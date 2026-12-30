@@ -89,6 +89,18 @@ metadata into the image.
 Every hardware claim is listed in `mco/HARDWARE.md` and is NOT TESTED until it
 has been measured on a board.
 
+## Design notes
+
+- [Installing and updating](docs/updates.md): the board profiles, what a
+  first install erases, and how each flavour takes its next image.
+- [Locked boxes](docs/locked-boxes.md): only approved phones and only our
+  firmware, for the `secure` flavour.
+- [Release formats](docs/release-formats.md): the `MCOBOX2` file a locked box
+  takes, the security floor, and the rule for the next format.
+
+Source comments that cite "ADR 0026" and "ADR 0027" mean the decisions these
+notes now carry: locked boxes and release formats.
+
 ## Reporting a security problem
 
 Use GitHub's private vulnerability reporting on this repository (Security tab,
