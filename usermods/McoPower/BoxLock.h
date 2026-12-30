@@ -9,6 +9,7 @@
 #include <esp_system.h>
 #include <Update.h>
 #include <nvs.h>
+#include "BoxRules.h"
 #include "NoiseCrypto.h"
 #include "RemoteBox.h"
 #include "SecureServer.h"
@@ -157,27 +158,14 @@ constexpr uint8_t updateKeys[2][65] = {MCO_UPDATE_KEYS};
 constexpr char boxServer[] = "mcoServer=" MCO_HOST ":" MCO_TEXT(MCO_PORT);
 
 // Only refuses. It is the first handler WLED's server asks, because usermods
-// start before the server does (wled.cpp:546,635).
+// start before the server does (wled.cpp:546,635). What it refuses is
+// rules::refused (BoxRules.h).
 class BoxGuard : public AsyncWebHandler {
-  static bool appPath(const String& url) {
-    for (const char* path : {"/json", "/json/state", "/json/si", "/json/info", "/json/eff", "/json/pal", "/json/fxdata",
-                             "/json/palx", "/json/live", "/json/nodes", "/presets.json", "/win", "/ws"})
-      if (url.equals(path)) return true;
-    return false;
-  }
-  static bool firmware(const String& url) {
-    return !strncasecmp(url.c_str(), "/update", 7); // wled_server.cpp:511-615
-  }
   static bool refused(AsyncWebServerRequest* request) {
-    const String& url = request->url();
-    // Updates have to be signed, so nobody uses WLED's own page.
-    if (firmware(url)) return true;
-    const IPAddress from = request->client()->remoteIP();
-    // This box's own workers, after they checked the phone.
-    if (from == IPAddress(127, 0, 0, 1)) return false;
-    // A box nobody owns yet gets its Wi-Fi over its own setup network.
-    if (!boxOwned.load() && apActive && request->client()->localIP() == WiFi.softAPIP()) return false;
-    return !(boxApps.load() && appPath(url));
+    AsyncClient* client = request->client();
+    const rules::WebAsk ask{request->url().c_str(), client->remoteIP() == IPAddress(127, 0, 0, 1),
+                            apActive && client->localIP() == WiFi.softAPIP()};
+    return rules::refused(ask, {boxOwned.load(), boxApps.load()});
   }
 public:
   bool canHandle(AsyncWebServerRequest* request) override { return refused(request); }
@@ -187,8 +175,7 @@ public:
     // Enough for the app to find the box and ask for its label.
     if (request->method() == HTTP_GET && request->url().equals("/json/info")) {
       char text[96];
-      snprintf(text, sizeof(text), "{\"brand\":\"MCO\",\"mac\":\"%s\",\"mcoBox\":1,\"port\":%u,\"owned\":%s}", identity,
-               unsigned(securePort), boxOwned.load() ? "true" : "false");
+      rules::discoveryReply(text, sizeof(text), identity, unsigned(securePort), boxOwned.load());
       request->send(200, "application/json", text);
       return;
     }
@@ -298,7 +285,7 @@ BoxGuard boxGuard;
 // E1.31, Art-Net and DDP. DDP has no switch at all (e131.cpp:32-84), so the
 // listeners get a new receiver before WLED first starts them (wled.cpp:968).
 void lightsPacket(e131_packet_t* packet, IPAddress from, byte protocol, size_t size) {
-  if (boxApps.load()) handleE131Packet(packet, from, protocol, size);
+  if (rules::admitLights(boxApps.load())) handleE131Packet(packet, from, protocol, size);
 }
 void closeListener(ESPAsyncE131& listener) {
   listener.~ESPAsyncE131();
@@ -315,28 +302,47 @@ void lockBox() {
 }
 
 // WLED opens these again after a reconnect or a settings change, so this runs
-// on every pass. None of it is written to the settings by itself.
+// on every pass. None of it is written to the settings by itself. What closes
+// is rules::closeOtherWays (BoxRules.h). Only a switch it turned off is
+// written back; the others are left as WLED has them.
 void closeOtherWays() {
-  aOtaEnabled = false;         // wled.cpp:135,941
-  serialCanRX = false;         // wled_serial.cpp:75
-  if (boxApps.load()) return;
-  if (udpConnected) {          // udp.cpp:488: sync, live pixels and the JSON API over UDP
-    notifierUdp.stop();
-    if (udpRgbConnected) rgbUdp.stop();
-    if (udp2Connected) notifier2Udp.stop();
-    udpConnected = udpRgbConnected = udp2Connected = false;
-  }
+  rules::OtherWays was{};
+  was.arduinoOta = aOtaEnabled;   // wled.cpp:135,941
+  was.serialRx = serialCanRX;     // wled_serial.cpp:75
+  was.udp = udpConnected;         // udp.cpp:488: sync, live pixels and the JSON API over UDP
+  was.udpRgb = udpRgbConnected;
+  was.udp2 = udp2Connected;
 #ifndef WLED_DISABLE_ESPNOW
-  enableESPNow = false;
+  was.espNow = enableESPNow;
 #endif
 #ifndef WLED_DISABLE_MQTT
-  mqttEnabled = false;
+  was.mqtt = mqttEnabled;
 #endif
 #ifndef WLED_DISABLE_ALEXA
-  alexaEnabled = false;
+  was.alexa = alexaEnabled;
 #endif
 #ifndef WLED_DISABLE_HUESYNC
-  huePollingEnabled = false;
+  was.hue = huePollingEnabled;
+#endif
+  rules::OtherWays now = was;
+  rules::closeOtherWays(now, boxApps.load());
+  auto closed = [](bool before, bool after) { return before && !after; };
+  if (closed(was.arduinoOta, now.arduinoOta)) aOtaEnabled = false;
+  if (closed(was.serialRx, now.serialRx)) serialCanRX = false;
+  if (closed(was.udp, now.udp)) { notifierUdp.stop(); udpConnected = false; }
+  if (closed(was.udpRgb, now.udpRgb)) { rgbUdp.stop(); udpRgbConnected = false; }
+  if (closed(was.udp2, now.udp2)) { notifier2Udp.stop(); udp2Connected = false; }
+#ifndef WLED_DISABLE_ESPNOW
+  if (closed(was.espNow, now.espNow)) enableESPNow = false;
+#endif
+#ifndef WLED_DISABLE_MQTT
+  if (closed(was.mqtt, now.mqtt)) mqttEnabled = false;
+#endif
+#ifndef WLED_DISABLE_ALEXA
+  if (closed(was.alexa, now.alexa)) alexaEnabled = false;
+#endif
+#ifndef WLED_DISABLE_HUESYNC
+  if (closed(was.hue, now.hue)) huePollingEnabled = false;
 #endif
 }
 
