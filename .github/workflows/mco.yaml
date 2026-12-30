@@ -152,8 +152,6 @@ jobs:
       matrix: ${{ fromJSON(needs.firmware-envs.outputs.matrix) }}
     env:
       ENV: ${{ matrix.env }}
-      # No relay is real in CI: the image only has to build and verify.
-      RELAY: https://relay.invalid
     steps:
       - uses: actions/checkout@v4
 
@@ -186,17 +184,31 @@ jobs:
           key: pio-${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('platformio.ini', 'mco/platformio_mco.ini', 'requirements.txt') }}
 
       - name: Build and verify
+        env:
+          # No relay is real in CI: the image only has to build and verify. On a
+          # tag it is the owner's repository variable MCO_RELAY (an HTTPS
+          # origin, not a secret), or relay.invalid while that is empty; the
+          # release job reads which from each build's manifest and marks the
+          # files -norelay. Only this step sees it, and it masks it first.
+          RELAY: ${{ startsWith(github.ref, 'refs/tags/mco-') && vars.MCO_RELAY || 'https://relay.invalid' }}
         run: |
           set -euo pipefail
+          echo "::add-mask::$RELAY"
           args=(--env "$ENV" --out "$RUNNER_TEMP/out")
           case "$ENV" in
             *_cloud) args+=(--relay "$RELAY") ;;
             *_secure)
-              # Throwaway update keys: the helper keeps only the public halves
-              # and deletes the private ones before it returns. Nothing is uploaded.
-              bash mco/ci-throwaway-keys.sh "$RUNNER_TEMP/keys"
-              args+=(--relay "$RELAY" --update-key "$RUNNER_TEMP/keys/main.txt"
-                     --update-key "$RUNNER_TEMP/keys/spare.txt") ;;
+              # The public update keys in the tree once the owner has added them.
+              # Until then, throwaway keys: the helper keeps only the public
+              # halves and deletes the private ones before it returns.
+              if [ -f mco/keys/main.txt ] && [ -f mco/keys/spare.txt ]; then
+                keys=mco/keys
+              else
+                bash mco/ci-throwaway-keys.sh "$RUNNER_TEMP/keys"
+                keys="$RUNNER_TEMP/keys"
+              fi
+              args+=(--relay "$RELAY" --update-key "$keys/main.txt"
+                     --update-key "$keys/spare.txt") ;;
           esac
           python3 -B mco/build.py build "${args[@]}"
 
@@ -214,11 +226,26 @@ jobs:
           fi
           echo "| $ENV | $image | $slot | $headroom |" >> "$GITHUB_STEP_SUMMARY"
           if [ "$headroom" -lt 32768 ]; then
-            echo "::error::$ENV has $headroom bytes of OTA headroom, under 32768" >&2
-            exit 1
+            if [[ "$GITHUB_REF" == refs/tags/mco-* ]]; then
+              # A release lists the env as dropped (mco/release.py) and carries on.
+              echo "::warning::$ENV has $headroom bytes of OTA headroom, under 32768: dropped from the release"
+              touch "$RUNNER_TEMP/out/dropped"
+            else
+              echo "::error::$ENV has $headroom bytes of OTA headroom, under 32768" >&2
+              exit 1
+            fi
           elif [ "$headroom" -lt 65536 ]; then
             echo "::warning::$ENV has $headroom bytes of OTA headroom, under 65536"
           fi
+
+      - name: Keep the output for the release
+        if: startsWith(github.ref, 'refs/tags/mco-')
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.env }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: error
+          retention-days: 3
 
       - name: Save the toolchain and build cache
         if: github.event_name == 'push' && steps.pio-cache.outputs.cache-hit != 'true'
@@ -229,3 +256,43 @@ jobs:
             ~/.platformio/platforms
             ~/.buildcache
           key: ${{ steps.pio-cache.outputs.cache-primary-key }}
+
+  # A pre-release of the tag, assembled by mco/release.py from what every
+  # firmware job kept. It uses no secret: the job's own token, and write access
+  # on this job alone. An env short of headroom is listed in the notes and not
+  # uploaded.
+  release:
+    # A release needs the secret scan and the host tests as much as the builds.
+    needs: [hygiene, host, mbedtls, firmware]
+    if: startsWith(github.ref, 'refs/tags/mco-')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mco_*
+          path: ${{ runner.temp }}/built
+
+      - name: Assemble the release files
+        run: |
+          set -euo pipefail
+          python3 -B mco/release.py --in "$RUNNER_TEMP/built" --out "$RUNNER_TEMP/release"
+          ls -l "$RUNNER_TEMP/release"
+
+      - name: Publish the pre-release
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" --verify-tag --prerelease --title "$TAG" \
+            --notes-file "$RUNNER_TEMP/release/RELEASE-NOTES.md" "$RUNNER_TEMP"/release/*
