@@ -232,6 +232,36 @@ void write_failure_retries_next_boot() {
 
 // The health signal's session: a handshake, then one request answered. Both
 // the home port and the relay hand each request to SecureBox::serve.
+// What secureRun asks before it settles the other OTA slot (OtherSlot.h):
+// whether this image has proven healthy this boot, after the floor's own step.
+void healthy_says_when_this_image_has_proven_itself() {
+  FloorFlash flash;
+  Floor floor(flash, 3);
+  CHECK(!floor.healthy(healthy - 1, 1) && !floor.healthy(healthy, 0));
+  CHECK(floor.healthy(healthy, 1) && flash.saves == 1);
+  // From then on, for the rest of the boot, with no second write.
+  CHECK(floor.healthy(healthy + 1, 0) && floor.healthy(healthy * 3, 2) && flash.saves == 1);
+  // A later boot that only confirms the floor has proven itself too.
+  Floor next(flash, 3);
+  CHECK(next.healthy(healthy, 1) && flash.saves == 1);
+  // A write that fails, or a floor the store cannot read, does not change
+  // what the image proved: the floor waits for the next boot, the slot not.
+  FloorFlash full;
+  full.full = true;
+  Floor unwritten(full, 4);
+  CHECK(unwritten.healthy(healthy, 1) && !full.written);
+  FloorFlash broken;
+  broken.broken = true;
+  Floor unread(broken, 4);
+  CHECK(unread.healthy(healthy, 1) && broken.saves == 0);
+  // An image below the floor proves nothing, however long it runs.
+  FloorFlash raised;
+  raised.kept = record(5);
+  raised.written = true;
+  Floor below(raised, 4);
+  CHECK(!below.healthy(healthy * 10, 9) && raised.saves == 0);
+}
+
 void sessions_done_counts_answered_sessions() {
   Rig rig;
   Pair primary, stranger;
@@ -265,6 +295,7 @@ int main() {
   damaged_floor_reads_as_none();
   healthy_twice_writes_once();
   write_failure_retries_next_boot();
+  healthy_says_when_this_image_has_proven_itself();
   sessions_done_counts_answered_sessions();
   std::cout << "floor ok\n";
 }

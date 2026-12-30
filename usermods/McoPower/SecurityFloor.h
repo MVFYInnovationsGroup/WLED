@@ -73,13 +73,18 @@ public:
   // From the loop. Once this image has proven healthy it raises the floor to
   // its own number, at most once per boot, never lowering it. An image below
   // the floor proves nothing. A write that fails is tried again next boot.
-  void healthy(uint32_t uptimeMillis, unsigned sessionsDone) {
-    if (tried_ || uptimeMillis < healthyMillis || !sessionsDone || below()) return;
+  // True from the moment this image has proven healthy this boot, after its
+  // step on the floor, whether or not the store took the write: what the
+  // image proved stands either way (BoxLock.h settles the other OTA slot).
+  bool healthy(uint32_t uptimeMillis, unsigned sessionsDone) {
+    if (tried_) return true;
+    if (uptimeMillis < healthyMillis || !sessionsDone || below()) return false;
     tried_ = true;
-    if (unreadable_ || stored_ == effective()) return;
+    if (unreadable_ || stored_ == effective()) return true;
     FloorRecord r{magic, effective(), 0};
     r.sum = checksum(r);
     if (store_.save(r)) stored_ = r.floor;
+    return true;
   }
 };
 

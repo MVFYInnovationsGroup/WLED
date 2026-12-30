@@ -26,7 +26,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import build  # noqa: E402
-from build import (FLAVOURS, INI, OCTA, PIN, PROFILES, RELAY_ROOTS, ROOT, UPDATE_VERSION,  # noqa: E402
+from build import (FLAVOURS, INI, MCO_POWER, OCTA, PIN, PROFILES, RELAY_ROOTS, ROOT,  # noqa: E402
+                   SECURE_MARK, UPDATE_VERSION,
                    build_inputs, build_options, canonical_origin, check_controller, check_tree,
                    pio_environment, env_name, envs, for_update, parse_env, read_envs,
                    shared_settings, source_of, update_keys, update_version, verify_build_dir,
@@ -365,6 +366,19 @@ class BuildTests(unittest.TestCase):
                  if path.is_file() and forbidden.search(path.read_bytes())]
         self.assertEqual(found, [])
 
+    def test_the_secure_mark_is_the_one_a_box_looks_for(self):
+        # OtherSlot.h's mark, with its NUL, and only the lock includes it, so
+        # only a secure image can carry it.
+        header = (MCO_POWER / "OtherSlot.h").read_text()
+        found = re.findall(r'constexpr char secureImageMark\[\] = "([^"]*)";', header)
+        self.assertEqual([found[0].encode() + b"\0"] if found else found, [SECURE_MARK])
+        including = sorted(path.name for path in MCO_POWER.iterdir()
+                           if path.is_file() and '#include "OtherSlot.h"' in path.read_text())
+        self.assertEqual(including, ["BoxLock.h"])
+        power = (MCO_POWER / "McoPower.cpp").read_text()
+        self.assertEqual(power.count('#include "BoxLock.h"'), 1)
+        self.assertIn('#ifdef MCO_SECURE\n#include "BoxLock.h"', power)
+
     def test_a_locked_image_is_never_an_ordinary_update(self):
         for extra in (["--for-update"], ["--rollback-from", "x"]):
             made = run_build("build", "--env", env_name("esp32dev_8M", "secure"),
@@ -459,12 +473,17 @@ class BuildTests(unittest.TestCase):
             (image[:0xB0] + bytes(32) + image[0xD0:], expected, host),
             # A cloud image without mcoCloud would be one with its own kit inside.
             (image.replace(b"mcoCloud", b"notCloud"), expected, host),
+            # Only a secure image carries the mark a box keeps in its other slot.
+            (image + SECURE_MARK, expected, host),
         ]
         for binary, partitions, secret in bad_cases:
             with self.assertRaises(ValueError):
                 verify_image(board, binary, partitions, secret)
         verify_image("esp32dev", sample("MCO_Frame_ESP32_4M", size=4),
                      layout(0x180000), None)
+        with self.assertRaises(ValueError):
+            verify_image("esp32dev", sample("MCO_Frame_ESP32_4M", size=4) + SECURE_MARK,
+                         layout(0x180000), None)
         s3 = verify_image("esp32s3dev_16MB_opi", sample("MCO_Frame_S3_16M_opi", size=16, chip=9),
                           layout(0x300000), None)
         self.assertEqual(s3["psram"], "opi")
@@ -541,7 +560,7 @@ class BuildTests(unittest.TestCase):
         keys = ["04" + "11" * 64, "04" + "22" * 64]
         lock = dict(board=PROFILES[OCTA].box_board, security=3, keys=keys, server="cloud.example.com:443")
         points = b"".join(map(bytes.fromhex, keys))
-        locked = b"mcoBoxX-MCO-SealedmcoServer=cloud.example.com:443\0"
+        locked = b"mcoBoxX-MCO-SealedmcoServer=cloud.example.com:443\0" + SECURE_MARK
         made = verify_image(OCTA, image + locked + points, parts, secret, secure=lock)
         self.assertEqual((made["secure"], made["security"], made["updateKeys"]), (True, 3, keys))
         for body, secure in ((image + locked, None), (image + b"mcoCloud" + points, lock),
@@ -549,7 +568,12 @@ class BuildTests(unittest.TestCase):
                              (image + locked + points, dict(lock, server="cloud.example.com:8443")),
                              (image + b"mcoBoxX-MCO-Sealed" + points, lock), (image + b"mcoBox" + points, lock),
                              (image + locked + b"mcoCloud" + points, lock),
-                             (image + locked + b"X-MCO-Tunnel" + points, lock)):
+                             (image + locked + b"X-MCO-Tunnel" + points, lock),
+                             # Without the mark a box keeps in its other slot,
+                             # and the mark in an unlocked cloud image.
+                             (image + locked.replace(SECURE_MARK, b"") + points, lock),
+                             (image + locked.replace(SECURE_MARK, b"mcoSecureImag\0") + points, lock),
+                             (image + b"mcoCloud" + SECURE_MARK, None)):
             with self.assertRaises(ValueError):
                 verify_image(OCTA, body, parts, secret, secure=secure)
         # An unlocked cloud image must report its registration (mcoCloud).
@@ -746,7 +770,8 @@ class BuildTests(unittest.TestCase):
         keys = ["04" + "11" * 64, "04" + "22" * 64]
         host = b"relay.example.test"
         image = (sample(PROFILES[board].release(True), secret=host)
-                 + b"mcoBoxX-MCO-SealedmcoServer=relay.example.test:443\0" + b"".join(map(bytes.fromhex, keys))
+                 + b"mcoBoxX-MCO-SealedmcoServer=relay.example.test:443\0" + SECURE_MARK
+                 + b"".join(map(bytes.fromhex, keys))
                  + b"mcoDates\0mcoOnce\0mcoHold\0mcoRefresh\0")
         inputs = build_inputs(env_name(board, "secure"), shared_settings("https://relay.example.test"),
                               RELAY_ROOTS, dict(board=board, security=1, keys=keys, server="relay.example.test:443"),

@@ -5,12 +5,15 @@
 // McoPower.cpp in builds with MCO_SECURE. References are to WLED 54ad04bd.
 #include <atomic>
 #include <new>
+#include <esp_image_format.h>
 #include <esp_ota_ops.h>
+#include <esp_partition.h>
 #include <esp_system.h>
 #include <Update.h>
 #include <nvs.h>
 #include "BoxRules.h"
 #include "NoiseCrypto.h"
+#include "OtherSlot.h"
 #include "RemoteBox.h"
 #include "SecureServer.h"
 #include "SecurityFloor.h"
@@ -179,6 +182,49 @@ private:
     boxUpdating.store(false);
   }
 };
+
+// The other OTA slot, read and erased for OtherSlot.h. Only secureRun uses it,
+// once this image has proven healthy.
+struct BoxSlot {
+  const esp_partition_t* part;
+  unsigned reads = 0;
+  bool read(uint32_t offset, uint8_t* to, size_t size) {
+    // WLED's loop runs at this task's priority: give it a turn now and then.
+    if (++reads % 32 == 0) vTaskDelay(1);
+    return esp_partition_read(part, offset, to, size) == ESP_OK;
+  }
+  // The bootloader's own check of a whole image, which also says how long it is.
+  bool imageLength(uint32_t& length) {
+    static esp_image_metadata_t data;
+    const esp_partition_pos_t pos{part->address, part->size};
+    if (esp_image_verify(ESP_IMAGE_VERIFY_SILENT, &pos, &data) != ESP_OK) return false;
+    length = data.image_len;
+    return true;
+  }
+  // Keeps the slot or erases its first sector, which makes canRollBack() and
+  // esp_ota_check_rollback_is_possible() false. Not
+  // esp_ota_erase_last_boot_app_partition(): it goes by otadata, which a first
+  // install over USB leaves blank, and erases the whole slot. False while an
+  // update writes the slot, so a later pass asks again; an erase that fails is
+  // tried again next boot, so a broken flash does not make every pass read it.
+  static bool settle() {
+    if (updating.load() || Update.isRunning()) return false;
+    BoxSlot slot{esp_ota_get_next_update_partition(nullptr)};
+    if (!slot.part) return true;
+    static uint8_t buffer[1024];
+    // Read through a pointer the compiler cannot see through, so the mark's
+    // bytes stay in this image, where build.py looks for them.
+    const char* mark = secureImageMark;
+    __asm__ __volatile__("" : "+r"(mark));
+    if (!eraseOtherSlot(otherSlotHolds(slot, buffer, sizeof(buffer), mark, sizeof(secureImageMark)))) return true;
+    // The box's own updates write that slot in its turn (BoxFlash).
+    BoxClock::Guard guard;
+    if (updating.load() || Update.isRunning()) return false;
+    if (!boxInstalled.load()) esp_partition_erase_range(slot.part, 0, slot.part->erase_size);
+    return true;
+  }
+};
+
 constexpr uint8_t updateKeys[2][65] = {MCO_UPDATE_KEYS};
 // The build and signing tools look for this text, so what a release says about
 // its server is what was compiled.
@@ -308,7 +354,7 @@ void secureRun(void*) {
   }
   boxOpen = {&box, &roster, &policy, &local, buffers, secret, pub};
   boxState.store(1);
-  bool lasted = false;
+  bool lasted = false, slotSettled = false;
   for (;;) {
     if (!lasted && millis() >= PowerCount<BoxStore>::shortMillis) {
       power.lasted(); // this power-on was not short
@@ -320,7 +366,9 @@ void secureRun(void*) {
       box.tick(millis());
       sessions = box.sessionsDone();
     }
-    securityFloor.healthy(millis(), sessions); // outside the turn: it may write NVS
+    // Outside the turn: it may write NVS. Once this image has proven healthy,
+    // the other slot keeps only a secure image (BoxSlot), once per boot.
+    if (securityFloor.healthy(millis(), sessions) && !slotSettled) slotSettled = BoxSlot::settle();
     if (boxInstalled.load()) {
       vTaskDelay(pdMS_TO_TICKS(700)); // let the phone hear the answer
       doReboot = true;

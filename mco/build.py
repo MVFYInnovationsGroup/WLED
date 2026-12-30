@@ -49,6 +49,9 @@ UPDATE_VERSION = "17.0.0-devV5-mco"
 # Upstream's own override files are git-ignored, so a clean tree can still hold
 # one. Either would change a build without changing the commit it names.
 PRIVATE_CONFIGS = ("platformio_override.ini", "platformio_release.ini")
+# OtherSlot.h's secureImageMark, with its NUL. Only a secure image carries it,
+# and a locked box keeps an image in its other OTA slot only when it does.
+SECURE_MARK = b"mcoSecureImage\0"
 
 
 @dataclass(frozen=True)
@@ -434,6 +437,8 @@ def verify_image(board, image, partitions, host, installed=None, update=None,
             # A locked box takes only encrypted sessions from the relay.
             or (b"X-MCO-Sealed" in image) != bool(secure)
             or (secure and b"X-MCO-Tunnel" in image)
+            # Cloud and secure share a release name; only this tells them apart.
+            or (SECURE_MARK in image) != bool(secure)
             or (secure and f"mcoServer={secure['server']}\0".encode() not in image)
             or (secure and not all(bytes.fromhex(key) in image for key in secure["keys"]))):
         raise ValueError("Firmware release or capability check failed.")

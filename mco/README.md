@@ -55,6 +55,25 @@ its own credential when it is first registered and keeps it in its own
 protected storage (NVS). `McoPrivate.h` holds only the public values above,
 and `build.py` refuses an image that names a device token.
 
+## First install
+
+A box gets its first MCO image over USB, never through WLED's own update page.
+Erase the whole flash first, then write `factory.bin` from offset 0:
+
+```
+esptool.py erase_flash
+esptool.py write_flash 0x0 factory.bin
+```
+
+`factory.bin` holds the bootloader, the partition table and the first OTA slot.
+It leaves the second slot as it was, and WLED's boot-loop handling starts that
+slot when the running image keeps crashing. A box that had stock WLED, or had
+taken an update through WLED's page, can hold an unlocked image there. A secure
+image erases the second slot once it has proven healthy (10 minutes of uptime
+and one completed session) unless it holds a secure MCO image
+(`usermods/McoPower/OtherSlot.h`), but until then a crash loop could start
+whatever that slot holds. `erase_flash` leaves nothing there to start.
+
 ## Checking a release against its tag
 
 Each release's `manifest.json` names the source tag and commit and every build
