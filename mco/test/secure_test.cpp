@@ -290,8 +290,8 @@ static void remoteTests() {
   static RemoteBox<Courier, C> remote;
   const char* mac = "aabbccdd0011";
   uint32_t uptime = 1000;
-  CHECK(roster.begin(true) && roster.arm(primary.pub, uptime) == Change::Done && roster.begin(true) &&
-        roster.claim(primary.pub, "Owner", 5, 1) == Change::Done);
+  CHECK(roster.begin(true, 0) && roster.arm(primary.pub, uptime) == Change::Done && roster.begin(true, 0) &&
+        roster.claim(primary.pub, "Owner", 5, 1, uptime) == Change::Done);
 
   struct Got { unsigned status; std::string bytes; bool usable; };
   const auto send = [&](char channel, const std::string& bytes, bool cut = false) {
@@ -385,11 +385,131 @@ static void remoteTests() {
   const uint32_t before = roster.revision();
   CHECK(listed(primary) && !listed(wife) && roster.add(wife.pub, "Wife", 4, false, 1) == Change::Done && listed(wife) && roster.revision() != before);
   CHECK(ask(boss, 'a', "MCO", "remove", std::string((const char*)wife.pub, 32)) == 200 && !listed(wife));
-  while (roster.count() < maxPhones) { Pair p; CHECK(roster.add(p.pub, "Phone", 5, false, 1) == Change::Done); }
+  while (roster.count() < maxAdded) { Pair p; CHECK(roster.add(p.pub, "Phone", 5, false, 1) == Change::Done); }
+  // Invitations leave the last place to a recovery, which takes it. The
+  // invitation names no phone, so the phone that redeems it is counted then.
+  CHECK(ask(boss, 'a', "MCO", "invite", std::string(1, 0) + std::string(32, 'k') + "Guest") == 200);
+  Pair last;
+  CHECK(roster.arm(last.pub, uptime) == Change::Done && roster.begin(true, powerOnsToRecover) &&
+        roster.claim(last.pub, "Phone", 5, 1, uptime) == Change::Done && roster.count() == maxPhones);
   CHECK(listed(primary) && strlen(list) + 1 <= sizeof(list) && list[strlen(list) - 1] == '}');
 }
 
 static std::string key(const Pair& p) { return std::string((const char*)p.pub, 32); }
+
+static size_t occurrences(const std::string& text, const std::string& part) {
+  size_t n = 0;
+  for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) ++n;
+  return n;
+}
+
+// At 11 phones an invitation adds nobody new, but an owner's invitation still
+// makes a phone on the list an owner.
+static void invite_at_eleven_promotes_and_confirms() {
+  const auto invite = [](const uint8_t* secret, bool owner, const std::string& name) {
+    return std::string(1, owner) + std::string((const char*)secret, 32) + name;
+  };
+  Rig rig;
+  Pair primary, member, stranger, newcomer;
+  uint8_t code[32];
+  C::random(code, 32);
+  CHECK(rig.roster.begin(true, 0) && rig.roster.arm(primary.pub, rig.now.uptime) == Change::Done && rig.roster.begin(true, 0) &&
+        rig.roster.claim(primary.pub, "Owner", 5, 1, rig.now.uptime) == Change::Done);
+  CHECK(rig.roster.add(member.pub, "Member", 6, false, 1) == Change::Done);
+  while (rig.roster.count() < maxAdded) { Pair p; CHECK(rig.roster.add(p.pub, "Phone", 5, false, 1) == Change::Done); }
+  Link owner(rig, primary);
+  // A new phone finds no place, and the invitation stays open.
+  CHECK(owner.ask("MCO", "invite", invite(code, false, "Guest")) == 200);
+  {
+    Link l(rig, stranger, code);
+    CHECK(l.alive && l.ask("MCO", "phones") == 507 && !l.alive && rig.roster.count() == maxAdded && !rig.roster.find(stranger.pub));
+  }
+  // A member scanning an owner's invitation becomes an owner.
+  CHECK(owner.ask("MCO", "invite", invite(code, true, "Member")) == 200);
+  {
+    Link l(rig, member, code);
+    CHECK(l.alive && l.ask("MCO", "phones") == 200 && rig.roster.count() == maxAdded && rig.roster.find(member.pub)->owner == 1);
+  }
+  // A recovery takes the twelfth place. An owner confirms the new owner at
+  // once with an owner's invitation, and the handover ends with everyone kept.
+  CHECK(Link(rig, newcomer).ask("MCO", "arm") == 200 && rig.roster.begin(true, powerOnsToRecover));
+  CHECK(Link(rig, newcomer).ask("MCO", "claim", "New") == 200 && rig.roster.count() == maxPhones && rig.roster.handingOver());
+  Link again(rig, primary);
+  CHECK(again.ask("MCO", "invite", invite(code, true, "New")) == 200);
+  {
+    Link l(rig, newcomer, code);
+    CHECK(l.alive && l.ask("MCO", "phones") == 200 && rig.roster.find(newcomer.pub)->owner == 1 && !rig.roster.handingOver());
+  }
+  rig.box.tick(rig.now.uptime + Roster<Flash>::handoverMillis);
+  CHECK(rig.roster.count() == maxPhones && rig.roster.find(primary.pub)->owner == 1 && Link(rig, newcomer).phone.status == uint8_t(Access::Owner));
+}
+
+// Who may arm, and what a recovery leaves the owners it finds.
+static void armAndRecoveryTests() {
+  Rig rig;
+  Pair installer, stranger, newcomer, wife;
+  CHECK(rig.roster.begin(true, 0));
+  {
+    // A stranger on the Wi-Fi arms first. The installer hears so, and the
+    // power cycle that follows gives the box to nobody.
+    Link s(rig, stranger), i(rig, installer);
+    CHECK(s.ask("MCO", "arm") == 200 && i.ask("MCO", "arm") == 409);
+    CHECK(s.ask("MCO", "arm") == 429); // the same phone within 30 s
+    CHECK(rig.roster.begin(true, 0));
+    CHECK(s.ask("MCO", "claim", "Thief") == 403 && i.ask("MCO", "claim", "Installer") == 403 && rig.roster.count() == 0);
+  }
+  {
+    // Twelve arm writes in a start, then 429 for every phone until the next.
+    for (int n = 0; n < Roster<Flash>::armBudget / 2; ++n) {
+      Pair p;
+      CHECK(Link(rig, p).ask("MCO", "arm") == 200);
+      rig.now.uptime += 300000;
+      rig.box.tick(rig.now.uptime);
+      CHECK(!rig.flash.kept.isArmed);
+    }
+    Link i(rig, installer);
+    const int saves = rig.flash.saves;
+    CHECK(i.ask("MCO", "arm") == 429 && rig.flash.saves == saves);
+    CHECK(rig.roster.begin(true, 0) && i.ask("MCO", "arm") == 200);
+    CHECK(rig.roster.begin(true, 0) && i.ask("MCO", "claim", "Installer") == 200 && rig.roster.find(installer.pub)->owner == 1);
+    CHECK(rig.roster.add(wife.pub, "Wife", 4, false, 1) == Change::Done);
+    CHECK(i.ask("MCO", "apps", std::string(1, 1)) == 200 && rig.policy.on);
+  }
+  Link i(rig, installer), n(rig, newcomer);
+  const auto recover = [&] {
+    CHECK(n.ask("MCO", "arm") == 200);
+    // One power-on opens an owned box no more.
+    CHECK(rig.roster.begin(true, 0) && n.ask("MCO", "claim", "New") == 403);
+    CHECK(rig.roster.begin(true, powerOnsToRecover) && n.ask("MCO", "claim", "New") == 200);
+  };
+  recover();
+  // The owners and their settings stay through the handover.
+  CHECK(rig.roster.count() == 3 && rig.policy.on && i.ask("MCO", "phones") == 200);
+  // Not an owner yet, as its access says.
+  CHECK(i.body.find("\"name\":\"New\",\"owner\":false,\"added\":1800000000,\"since\":1800000000,\"pending\":true}") != std::string::npos);
+  CHECK(i.body.find("\"name\":\"Installer\",\"owner\":true,\"added\":1800000000,\"since\":1800000000}") != std::string::npos);
+  CHECK(i.body.find("\"name\":\"Wife\",\"owner\":false,\"added\":1,\"since\":1}") != std::string::npos);
+  CHECK(occurrences(i.body, "pending") == 1);
+  // Until it ends, the new owner has a guest's rights.
+  CHECK(n.ask("MCO", "phones") == 200 && n.ask("MCO", "apps", std::string(1, 0)) == 403 && rig.policy.on);
+  CHECK(n.ask("MCO", "remove", key(installer)) == 403 && n.ask("MCO", "release") == 403 && n.ask("MCO", "invite") == 403);
+  CHECK(n.ask("MCO", "arm") == 409);
+  // An owner who still has a phone says no.
+  CHECK(i.ask("MCO", "remove", key(newcomer)) == 200 && rig.roster.count() == 2 && n.ask("GET", "/json/state") == 403);
+  rig.box.tick(rig.now.uptime + Roster<Flash>::handoverMillis);
+  CHECK(rig.roster.find(installer.pub) && rig.policy.on);
+  // Nobody says no: once the handover is over the new owner is the only phone,
+  // and decides about apps and the cloud afresh.
+  rig.now.uptime += 30000; // one arm per phone per 30 s
+  recover();
+  const uint32_t claimed = rig.now.uptime;
+  rig.box.tick(claimed + Roster<Flash>::handoverMillis - 1);
+  CHECK(rig.roster.count() == 3 && rig.policy.on);
+  rig.box.tick(claimed + Roster<Flash>::handoverMillis);
+  CHECK(rig.roster.count() == 1 && !rig.policy.on && !rig.policy.online && i.ask("MCO", "phones") == 403);
+  CHECK(n.ask("MCO", "phones") == 200 && n.body.find("\"name\":\"New\",\"owner\":true") != std::string::npos);
+  CHECK(occurrences(n.body, "pending") == 0 && n.ask("MCO", "apps", std::string(1, 1)) == 200);
+}
 
 // A refused, damaged or interrupted update goes on with the same lights.
 struct Section {
@@ -431,9 +551,11 @@ void pauseTests() {
 int main() {
   pauseTests();
   remoteTests();
+  invite_at_eleven_promotes_and_confirms();
+  armAndRecoveryTests();
   Rig rig;
   Pair primary, wife, guest, thief;
-  CHECK(rig.roster.begin(true));
+  CHECK(rig.roster.begin(true, 0));
 
   // The label's key and the home network are not enough.
   {
@@ -450,7 +572,7 @@ int main() {
     CHECK(l.ask("MCO", "arm") == 200);
     const int saves = rig.flash.saves;
     CHECK(l.ask("MCO", "arm") == 429 && rig.flash.saves == saves);
-    CHECK(rig.roster.begin(true));
+    CHECK(rig.roster.begin(true, 0));
     CHECK(l.ask("MCO", "claim", "Owner") == 200);
     CHECK(l.ask("GET", "/json/info") == 200 && l.body == "{}");
   }

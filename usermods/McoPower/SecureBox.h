@@ -157,8 +157,6 @@ class SecureBox {
   Policy& policy_;
   SignedUpdate<Crypto, Flash> update_;
   Invitation invite_;
-  uint32_t armed_ = 0;
-  bool everArmed_ = false;
 
   static bool pathValid(const char* path) {
     // WLED decodes %xx before matching, so an escape could hide a path.
@@ -231,6 +229,8 @@ class SecureBox {
       case Change::Denied: return 403;
       case Change::Unknown: return 404;
       case Change::LastOwner: return 409;
+      case Change::Busy: return 409;     // from arm: "Another phone is setting up this box."
+      case Change::Later: return 429;    // from arm: once per phone per 30 s, and armBudget writes per start
       case Change::Invalid: return 400;
       case Change::Full: return 507;
       default: return 500;
@@ -260,8 +260,12 @@ class SecureBox {
     for (unsigned i = 0; i < roster_.count(); ++i) {
       const Phone& p = roster_.at(i);
       hex(key, p.key);
-      n = snprintf(line, sizeof(line), "%s{\"key\":\"%s\",\"name\":\"%.*s\",\"owner\":%s,\"added\":%u}", i ? "," : "",
-                   key, int(p.nameSize), p.name, p.owner ? "true" : "false", unsigned(p.added));
+      // "since" is when the phone joined; "pending" marks a recovery's new
+      // owner during its handover, which the owners may still refuse. Until
+      // then it is not an owner, as its access says.
+      n = snprintf(line, sizeof(line), "%s{\"key\":\"%s\",\"name\":\"%.*s\",\"owner\":%s,\"added\":%u,\"since\":%u%s}",
+                   i ? "," : "", key, int(p.nameSize), p.name, p.owner == 1 ? "true" : "false", unsigned(p.added),
+                   unsigned(p.added), p.owner == 2 ? ",\"pending\":true" : "");
       if (n <= 0 || size_t(n) >= sizeof(line) || !up.piece(line, size_t(n))) return false;
     }
     return up.piece("]}", 2) && up.finish();
@@ -313,14 +317,12 @@ class SecureBox {
     const bool owner = access == Access::Owner;
     Change result = Change::Denied;
     if (!strcmp(name, "arm") && !now.away) {
-      // Each request writes flash. A script must not wear it out.
-      if (everArmed_ && uint32_t(now.uptime - armed_) < 30000) return up.only(429);
+      // Roster::arm limits the flash writes a script can make.
       result = roster_.arm(phone, now.uptime);
-      armed_ = now.uptime;
-      everArmed_ = true;
     } else if (!strcmp(name, "claim") && !now.away) {
-      result = roster_.claim(phone, reinterpret_cast<char*>(body), size, now.seconds);
-      if (result == Change::Done) startOver();
+      result = roster_.claim(phone, reinterpret_cast<char*>(body), size, now.seconds, now.uptime);
+      // A recovery starts over when its handover ends (tick).
+      if (result == Change::Done && !roster_.handingOver()) startOver();
     } else if (access == Access::Unknown) {
       result = Change::Denied;
     } else if (!strcmp(name, "phones")) {
@@ -336,7 +338,9 @@ class SecureBox {
     } else if (!strcmp(name, "invite")) {
       if (size < 34 || body[0] > 1 || !Roster<Store>::nameValid(reinterpret_cast<char*>(body) + 33, size - 33))
         result = Change::Invalid;
-      else if (roster_.count() >= maxPhones) result = Change::Full;
+      // An invitation names no phone, so whether there is a place for it is
+      // decided when a phone redeems it: one already on the list always has
+      // one (Roster::add), and a new one only below maxAdded.
       else result = invite_.offer(body + 1, reinterpret_cast<char*>(body) + 33, size - 33, body[0], now.uptime)
           ? Change::Done : Change::Invalid;
     } else if (!strcmp(name, "uninvite")) {
@@ -413,9 +417,14 @@ public:
   SecureBox(Roster<Store>& roster, Policy& policy, Flash& flash, const UpdateRules& rules)
       : roster_(roster), policy_(policy), update_(flash, rules) {}
 
+  // A recovery's new owner is a member until its handover ends.
   Access access(const uint8_t* phone) const {
     const Phone* p = roster_.find(phone);
-    return !p ? Access::Unknown : p->owner ? Access::Owner : Access::Member;
+    return !p ? Access::Unknown : p->owner == 1 ? Access::Owner : Access::Member;
+  }
+  // Call from the loop, as Roster::tick.
+  void tick(uint32_t uptime) {
+    if (roster_.tick(uptime)) startOver();
   }
   bool greet(Session& session, Socket& socket, const uint8_t* secret, const uint8_t* pub, const char* mac,
              const Moment& now) {

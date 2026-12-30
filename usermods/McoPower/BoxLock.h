@@ -53,6 +53,8 @@ struct BoxStore {
     boxOwned.store(r.count != 0);
     return true;
   }
+  Load load(PowerRecord& out) { Load r; read("power", &out, sizeof(out), r); return r; }
+  bool save(const PowerRecord& r) { return write("power", &r, sizeof(r)); }
 };
 
 struct BoxPolicy {
@@ -225,19 +227,30 @@ void boxKeyText(char (&out)[44]) {
 }
 
 void secureRun(void*) {
+  static BoxStore store;
+  // First, before anything that can wait. lockBox starts this task once per
+  // boot and nothing starts it again, so boot() runs exactly once per boot,
+  // as it must: a second call in the same boot would find this boot's own
+  // mark and count it as a short power-on, and a count that includes the boot
+  // it runs in lets two short power-ons and a long one open a recovery.
+  static PowerCount<BoxStore> power(store);
+  const bool powerOn = esp_reset_reason() == ESP_RST_POWERON;
+  power.boot(powerOn);
+  // A box that cannot open its port proves nothing about its power.
+  const auto fail = [] {
+    power.clear();
+    boxState.store(2);
+    vTaskDelete(nullptr);
+  };
   static uint8_t secret[32], pub[32];
   Load found;
   if (!BoxStore::read("key", secret, sizeof(secret), found)) {
     // Made once, on the first start. The radio is on here, which the random
     // source needs. Unreadable is not the same as missing.
     while (found == Load::Empty && !WLED_CONNECTED && !apActive) vTaskDelay(pdMS_TO_TICKS(200));
-    if (found != Load::Empty || !MbedCrypto::random(secret, 32) || !BoxStore::write("key", secret, 32)) {
-      boxState.store(2);
-      vTaskDelete(nullptr);
-    }
+    if (found != Load::Empty || !MbedCrypto::random(secret, 32) || !BoxStore::write("key", secret, 32)) fail();
   }
   using Server = SecureServer<BoxClock, LocalServer, MbedCrypto, BoxStore, BoxPolicy, BoxFlash>;
-  static BoxStore store;
   static BoxPolicy policy;
   static Roster<BoxStore> roster(store);
   static BoxFlash flash;
@@ -250,11 +263,10 @@ void secureRun(void*) {
   static LocalServer local;
   auto* buffers = new (std::nothrow) SecureBuffers;
   auto* server = buffers ? new (std::nothrow) Server(box, local, *buffers) : nullptr;
-  // Only a real power cycle opens the short time to claim the box.
-  if (!named || !server || !MbedCrypto::base(pub, secret) || !roster.begin(esp_reset_reason() == ESP_RST_POWERON)) {
-    boxState.store(2);
-    vTaskDelete(nullptr);
-  }
+  // Only a real power cycle opens the short time to claim the box, and for a
+  // box with an owner only after three short ones. That opens it once.
+  if (!named || !server || !MbedCrypto::base(pub, secret) || !roster.begin(powerOn, power.count())) fail();
+  if (roster.recovering()) power.clear();
   for (int i = 0; i < 32; ++i) snprintf(boxPublic + 2 * i, 3, "%02x", pub[i]);
   boxOwned.store(roster.count() != 0);
   // So the app can tell the new firmware from the old one after an update.
@@ -271,8 +283,13 @@ void secureRun(void*) {
   }
   boxOpen = {&box, &roster, &policy, &local, buffers, secret, pub};
   boxState.store(1);
+  bool lasted = false;
   for (;;) {
-    { BoxClock::Guard guard; roster.tick(millis()); }
+    if (!lasted && millis() >= PowerCount<BoxStore>::shortMillis) {
+      power.lasted(); // this power-on was not short
+      lasted = true;
+    }
+    { BoxClock::Guard guard; box.tick(millis()); }
     if (boxInstalled.load()) {
       vTaskDelay(pdMS_TO_TICKS(700)); // let the phone hear the answer
       doReboot = true;

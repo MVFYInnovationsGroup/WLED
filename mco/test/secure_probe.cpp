@@ -133,7 +133,7 @@ int main(int argc, char** argv) {
   }
   Roster<Files> roster(files);
   const bool relayed = !strcmp(argv[1], "relay");
-  if (!roster.begin(argc > 5 && !relayed)) return 4;
+  if (!roster.begin(argc > 5 && !relayed, 0)) return 4;
   Local local{std::atoi(argv[2])};
   static SecureBuffers buffers;
   Flash flash{folder, {}};
@@ -212,6 +212,6 @@ int main(int argc, char** argv) {
   fflush(stdout);
   for (;;) {
     server.step(secret, pub, argv[3], uint32_t(time(nullptr)));
-    roster.tick(Clock::uptime());
+    box.tick(Clock::uptime());
   }
 }
