@@ -107,6 +107,46 @@ def git(repo, *args):
                    check=True, capture_output=True)
 
 
+def triggers_on_tags(workflow):
+    """Whether a workflow can start for a tag, read the cautious way: a push
+    without a branch filter or with a tag filter, a create or a release event,
+    or an `on:` this cannot read all count as yes."""
+    lines = workflow.splitlines()
+    start = next((i for i, line in enumerate(lines) if re.match(r"""(on|'on'|"on")\s*:""", line)), None)
+    if start is None:
+        return True
+    inline = lines[start].split(":", 1)[1].split("#", 1)[0].strip()
+    if inline:
+        return bool({"push", "create", "release"} & set(re.findall(r"[a-z_]+", inline)))
+    # The events are the keys at the first indentation under `on:`, and each
+    # holds the deeper lines after it.
+    events, current, indent = {}, None, None
+    for line in lines[start + 1:]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        depth = len(line) - len(line.lstrip())
+        if depth == 0:
+            break
+        if indent is None:
+            indent = depth
+        if depth <= indent:
+            key = re.match(r"\s*([A-Za-z_-]+)\s*:(.*)$", line)
+            if depth < indent or not key:
+                return True
+            current = key.group(1)
+            events[current] = [key.group(2).split("#", 1)[0].strip()]
+        else:
+            events[current].append(line)
+    if not events or {"create", "release"} & set(events):
+        return True
+    if "push" not in events:
+        return False
+    value, *body = events["push"]
+    keys = {re.match(r"\s*([A-Za-z_-]+)\s*:", line).group(1) for line in body
+            if re.match(r"\s*([A-Za-z_-]+)\s*:", line)}
+    return bool(value) or bool({"tags", "tags-ignore"} & keys) or not {"branches", "branches-ignore"} & keys
+
+
 class BuildTests(unittest.TestCase):
     def test_rollback_binds_previous_app_digest_to_board_and_installer(self):
         board = "esp32dev_8M"
@@ -870,6 +910,42 @@ class BuildTests(unittest.TestCase):
                          firmware)
         self.assertIsNotNone(step)
         self.assertLess(firmware.index("python3 -B mco/build.py build"), step.start())
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_no_other_workflow_acts_on_tags_or_reads_a_secret(self):
+        # Only mco.yaml may run for an mco-* tag or name a secret. Upstream's
+        # workflows were for upstream's own repository.
+        folder = ROOT / ".github/workflows"
+        others = sorted(path.name for path in folder.iterdir() if path.name != "mco.yaml")
+        for name in others:
+            text = (folder / name).read_text()
+            self.assertNotIn("secrets.", text, name)
+            self.assertFalse(triggers_on_tags(text), name)
+
+    def test_tag_triggers_are_read_cautiously(self):
+        cases = {
+            "on:\n  push:\n    branches: ['mco/**']\n  pull_request:\n": False,
+            "on:\n  push:\n    branches:\n      - '*'\n  pull_request:\n": False,
+            "on:\n  pull_request:\n    paths:\n      - usermods/**\n": False,
+            "on:\n  workflow_call:\n    inputs:\n      x:\n        type: boolean\n": False,
+            "on:\n  schedule:\n    - cron: '0 2 * * *'\n  workflow_dispatch:\n": False,
+            "on:\n  push:\n    tags:\n      - '*'\n": True,
+            "on:\n  push:\n    branches: [a]\n    tags: ['mco-*']\n": True,
+            "on:\n  push:\n    paths:\n      - usermods/**\n": True,
+            "on:\n  push:\n": True,
+            "on:\n  push:\n\n  pull_request:\n    branches: [a]\n": True,
+            "on:\n  create:\n": True,
+            "on:\n  release:\n    types: [published]\n": True,
+            "on: push\n": True,
+            "on: [pull_request, push]\n": True,
+            "on: [pull_request, workflow_dispatch]\n": False,
+            "name: x\njobs:\n": True,
+        }
+        for text, expected in cases.items():
+            self.assertEqual(triggers_on_tags("name: x\n" + text + "jobs:\n  a:\n    runs-on: x\n"), expected, text)
+        workflow = (ROOT / ".github/workflows/mco.yaml").read_text()
+        self.assertTrue(triggers_on_tags(workflow))
 
 
 class IniTests(unittest.TestCase):

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: EUPL-1.2
 #
-# CI of MCO for WLED. Upstream's own workflows are disabled in the repository
-# settings. This workflow holds no secrets.
+# CI of MCO for WLED, and the fork's only workflow: upstream's were for
+# upstream's repository and are not in this tree. This workflow holds no
+# secrets.
 name: MCO for WLED
 
 on:
