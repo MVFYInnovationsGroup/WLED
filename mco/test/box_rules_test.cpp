@@ -140,6 +140,27 @@ void win_refused_with_apps_on() {
   CHECK(!refused(fromLoopback("/win"), {true, true}));
 }
 
+// WLED answers any request whose path holds "win" with handleSet, through
+// its fallback (wled_server.cpp:687, set.cpp:968-970), and that changes the
+// lights or, with RB, restarts the box. Not on the setup network either:
+// there an unowned box takes its Wi-Fi and nothing else.
+void win_refused_on_the_setup_ap() {
+  for (const char* url : {"/win", "/win&T=1", "/win&RB", "/win&A=128&FX=9", "/winx", "/xwin", "/json/win",
+                          "/settings/win", "/presets.json/win"})
+    for (bool owned : both)
+      for (bool apps : both) {
+        CHECK(refused(fromSetupAp(url), {owned, apps}));
+        CHECK(refused(fromHome(url), {owned, apps}));
+        // The box's own workers still reach it.
+        CHECK(!refused(fromLoopback(url), {owned, apps}));
+      }
+  // WLED's Wi-Fi setup still works there, GET and POST alike (the guard sees
+  // the path only), with the files its pages load.
+  for (const char* url : {"/settings/wifi", "/settings/s.js", "/settings", "/json/networks", "/json/net", "/",
+                          "/style.css", "/common.js", "/favicon.ico", "/generate_204", "/json/info"})
+    CHECK(!refused(fromSetupAp(url), {false, false}));
+}
+
 bool admits(const std::string& body) {
   return admitState(reinterpret_cast<const std::uint8_t*>(body.data()), body.size());
 }
@@ -353,6 +374,7 @@ int main() {
   apps_off_refuses_every_app_path();
   apps_on_admits_exactly_app_paths();
   win_refused_with_apps_on();
+  win_refused_on_the_setup_ap();
   other_app_lighting_admitted_controller_refused();
   state_from_loopback_admitted_whatever_the_body();
   relay_allow_list_unchanged();
@@ -362,6 +384,6 @@ int main() {
   close_other_ways_udp_ports_close_with_the_sync_port();
   lights_dropped_when_apps_off();
   discovery_reply_text();
-  std::cout << "box_rules_test: 15 cases\n";
+  std::cout << "box_rules_test: 16 cases\n";
   return 0;
 }

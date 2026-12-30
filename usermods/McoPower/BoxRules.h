@@ -50,12 +50,18 @@ inline bool firmwarePath(const char* url) {
   return true;
 }
 
+// The paths WLED's HTTP API takes: its fallback hands every path it has no
+// route for to handleSet (wled_server.cpp:687), which acts on any that holds
+// "win" (set.cpp:968-970): the lights, and RB, which restarts the box.
+inline bool winPath(const char* url) { return std::strstr(url, "win") != nullptr; }
+
 inline bool refused(const WebAsk& ask, const BoxView& box) {
   // Updates have to be signed, so nobody uses WLED's own page.
   if (firmwarePath(ask.url)) return true;
   if (ask.loopback) return false;
-  // A box nobody owns yet gets its Wi-Fi over its own setup network.
-  if (!box.owned && ask.viaSetupAp) return false;
+  // A box nobody owns yet gets its Wi-Fi over its own setup network, and
+  // nothing else: not the lights, not a restart.
+  if (!box.owned && ask.viaSetupAp) return winPath(ask.url);
   return !(box.apps && appPath(ask.url));
 }
 
