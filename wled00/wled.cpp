@@ -1,5 +1,7 @@
 #define WLED_DEFINE_GLOBAL_VARS //only in one source file, wled.cpp!
 #include "wled.h"
+#define MCO_ROLLBACK_IMPLEMENTATION
+#include "mco_rollback.h"
 #if defined(ESP32) && defined(MCO_STALL_RECOVERY)
 #define MCO_STALL_IMPLEMENTATION
 #include "mco_stall.h"
@@ -367,6 +369,9 @@ void WLED::loop()
   loops++;
   lastRun = millis();
 #endif        // WLED_DEBUG
+#if defined(ESP32) && defined(MCO_PRIOR_DIGEST)
+  mco_rollback::beat(millis());
+#endif
 #if defined(ESP32) && defined(MCO_STALL_RECOVERY)
   mco_stall::monitor.beat();
 #endif
@@ -401,6 +406,9 @@ void WLED::disableWatchdog() {
 
 void WLED::setup()
 {
+#if defined(ESP32) && defined(MCO_PRIOR_DIGEST)
+  mco_rollback::begin();
+#endif
 #if defined(ESP32) && defined(MCO_STALL_RECOVERY)
   mco_stall::monitor.setup();
 #endif

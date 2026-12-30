@@ -1,4 +1,5 @@
 #include "wled.h"
+#include "mco_rollback.h"
 #include "mco_frame_clock.h"
 #if defined(ESP32) && defined(MCO_STALL_RECOVERY)
 #include "mco_stall.h"
@@ -910,6 +911,9 @@ void serializeInfo(JsonObject root)
   root[F("mcoDates")] = 1;
   root[F("mcoResume")] = 1;
   mco_frame::writeInfo(root);
+#if defined(ESP32) && defined(MCO_PRIOR_DIGEST)
+  mco_rollback::writeInfo(root);
+#endif
   UsermodManager::addToJsonInfo(root);
 
   uint16_t os = 0;

@@ -193,6 +193,23 @@ class FramePatches(unittest.TestCase):
         self.assertContains("wled_server.cpp", "mco_stall::protectUpload(request);")
         self.assertContains("json.cpp", "mco_stall::writeInfo(root);")
 
+    def test_rollback_hooks(self):
+        wled = read("wled.cpp")
+        self.assertEqual(wled.count("mco_rollback::begin();"), 1)
+        self.assertEqual(wled.count("mco_rollback::beat(millis());"), 1)
+        self.assertLess(wled.index("mco_rollback::begin();"), wled.index("handleBootLoop();"))
+        self.assertLess(wled.index("mco_rollback::beat(millis());"),
+                        wled.index("mco_stall::monitor.beat();"))
+        self.assertContains("json.cpp", "mco_rollback::writeInfo(root);")
+        # A trial build keeps upstream's boot-loop recovery, except its
+        # second, unverified automatic slot switch.
+        native = read("util.cpp").split("case BOOTLOOP_ACTION_OTA:", 1)[1]
+        before, after = native.split("#ifndef MCO_PRIOR_DIGEST", 1)
+        guarded, rest = after.split("#endif", 1)
+        self.assertTrue("Update.rollBack();" in guarded)
+        self.assertFalse("Update.rollBack();" in before + rest)
+        self.assertTrue("++bl_actiontracker;" in rest)
+
     def test_staged_programs(self):
         marked = sorted(path.name for path in TESTS.glob("*_test.cpp")
                         if marker(path) == "staged")

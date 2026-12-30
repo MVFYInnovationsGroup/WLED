@@ -1135,10 +1135,12 @@ void handleBootLoop() {
       break;
     case BOOTLOOP_ACTION_OTA:
 #ifndef ESP8266
+#ifndef MCO_PRIOR_DIGEST
       if(Update.canRollBack()) {
         DEBUG_PRINTLN(F("Swapping boot partition..."));
         Update.rollBack(); // swap boot partition
       }
+#endif
       ++bl_actiontracker;
       break;
 #else
