@@ -1,5 +1,8 @@
 #include "wled.h"
 #include "mco_frame_clock.h"
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+#include "mco_stall.h"
+#endif
 
 #ifndef WLED_DISABLE_OTA
   #include "ota_update.h"  
@@ -210,6 +213,9 @@ static void handleUpload(AsyncWebServerRequest *request, const String& filename,
     return;
   }
   if (!index) {
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::protectUpload(request);
+#endif
     String finalname = filename;
     if (finalname.charAt(0) != '/') {
       finalname = '/' + finalname; // prepend slash if missing
@@ -225,7 +231,11 @@ static void handleUpload(AsyncWebServerRequest *request, const String& filename,
   if (isFinal) {
     request->_tempFile.close();
     if (filename.indexOf(F("cfg.json")) >= 0) { // check for filename with or without slash
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::setReboot(true);
+#else
       doReboot = true;
+#endif
       request->send(200, FPSTR(CONTENT_TYPE_PLAIN), F("Config restore ok.\nRebooting..."));
     } else {
       if (filename.indexOf(F("palette")) >= 0 && filename.indexOf(F(".json")) >= 0) loadCustomPalettes();
@@ -318,6 +328,9 @@ static void createEditHandler() {
     }
 
     if (func == "delete") {
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::Guard mcoGuard;
+#endif
       if (!WLED_FS.remove(path))
         request->send(500, FPSTR(CONTENT_TYPE_PLAIN), F("Delete failed"));
       else
@@ -408,7 +421,11 @@ void initServer()
 
   server.on(F("/reset"), HTTP_GET, [](AsyncWebServerRequest *request){
     serveMessage(request, 200, FPSTR(s_rebooting), F("Please wait ~10 seconds."), 131);
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::setReboot(true);
+#else
     doReboot = true;
+#endif
   });
 
   server.on(F("/settings"), HTTP_POST, [](AsyncWebServerRequest *request){
@@ -852,7 +869,12 @@ void serveSettings(AsyncWebServerRequest* request, bool post) {
     case SUBPAGE_UPDATE  :  content = PAGE_update;        len = PAGE_update_length;
       #ifdef ARDUINO_ARCH_ESP32
       if (request->hasArg(F("revert")) && inLocalSubnet(request->client()->remoteIP()) && Update.canRollBack()) {
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::Guard mcoGuard;
+  mco_stall::setReboot(Update.rollBack());
+#else
         doReboot = Update.rollBack();
+#endif
         if (doReboot) {
           serveMessage(request, 200, F("Reverted to previous version!"), FPSTR(s_rebooting), 133);
         } else {

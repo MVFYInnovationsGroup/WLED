@@ -1,4 +1,7 @@
 #include "wled.h"
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+#include "mco_stall.h"
+#endif
 #include "bus_wrapper.h" // resolveBusConfigLayout()
 
 /*
@@ -690,9 +693,16 @@ void handleSettingsSet(AsyncWebServerRequest *request, byte subPage)
   case SUBPAGE_SEC: {
     if (request->hasArg(F("RS"))) //complete factory reset
     {
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::Guard mcoGuard;
+#endif
       WLED_FS.format();
       serveMessage(request, 200, F("All Settings erased."), F("Connect to WLED-AP to setup again"),255);
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::setReboot(true);
+#else
       doReboot = true; // may reboot immediately on dual-core system (race condition) which is desireable in this case
+#endif
     }
 
     // Check OTA password validation FIRST before processing any other changes
@@ -957,7 +967,11 @@ void handleSettingsSet(AsyncWebServerRequest *request, byte subPage)
   lastEditTime = millis();
   // do not save if factory reset or LED settings (which are saved after LED re-init)
   configNeedsWrite = subPage != SUBPAGE_LEDS && !(subPage == SUBPAGE_SEC && doReboot);
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  if (subPage == SUBPAGE_UM) mco_stall::setReboot(request->hasArg(F("RBT")));
+#else
   if (subPage == SUBPAGE_UM) doReboot = request->hasArg(F("RBT")); // prevent race condition on dual core system (set reboot here, after configNeedsWrite has been set)
+#endif
   #ifndef WLED_DISABLE_ALEXA
   if (subPage == SUBPAGE_SYNC) alexaInit();
   #endif
@@ -1328,7 +1342,11 @@ bool handleSet(AsyncWebServerRequest *request, const String& req, bool apply)
   }
 
   pos = req.indexOf(F("RB"));
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  if (pos > 0) mco_stall::setReboot(true);
+#else
   if (pos > 0) doReboot = true;
+#endif
 
   // clock mode, 0: normal, 1: countdown
   pos = req.indexOf(F("NM="));

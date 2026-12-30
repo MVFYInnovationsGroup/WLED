@@ -1,5 +1,8 @@
 #include "ota_update.h"
 #include "wled.h"
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+#include "mco_stall.h"
+#endif
 
 #ifdef ESP32
 #include <esp_app_format.h>
@@ -43,6 +46,9 @@ constexpr size_t METADATA_SEARCH_RANGE = 512;  // bytes
 // State structure for update process
 namespace {
   struct UpdateContext {
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::Guard mcoGuard;
+#endif
     // State flags
     // FUTURE: the flags could be replaced by a state machine
     bool replySent = false;
@@ -205,7 +211,11 @@ static void endOTA(AsyncWebServerRequest *request) {
         #ifndef ESP8266
         bootloopCheckOTA(); // let the bootloop-checker know there was an OTA update
         #endif
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::setReboot(true);
+#else
         doReboot = true;
+#endif
         context->needsRestart = false;
       }
     }
@@ -699,6 +709,9 @@ static bool verifyBootloaderImage(const uint8_t* &buffer, size_t &len, String& b
 
 // Bootloader OTA context structure
 struct BootloaderUpdateContext {
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::Guard mcoGuard;
+#endif
   // State flags
   bool replySent = false;
   bool uploadComplete = false;
@@ -802,7 +815,11 @@ std::pair<bool, String> getBootloaderOTAResult(AsyncWebServerRequest *request) {
 
   // If upload was successful, return empty string and trigger reboot
   if (context->uploadComplete && errorMsg.isEmpty()) {
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::setReboot(true);
+#else
     doReboot = true;
+#endif
     endBootloaderOTA(request);
     return std::make_pair(needsReply, String());
   }

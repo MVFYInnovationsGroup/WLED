@@ -2,6 +2,9 @@
 #include "mco_frame_clock.h"
 #include "mco_dates.h"
 #include "mco_resume.h"
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+#include "mco_stall.h"
+#endif
 #include "wled_ethernet.h"
 #include "bus_wrapper.h"
 
@@ -825,7 +828,11 @@ bool deserializeConfig(JsonObject doc, bool fromFS) {
 
   if (fromFS) return needsSave;
   // if from /json/cfg
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::setReboot(doc[F("rb")] | doReboot);
+#else
   doReboot = doc[F("rb")] | doReboot;
+#endif
   if (doInitBusses) return false; // no save needed, will do after bus init in wled.cpp loop
   return (doc["sv"] | true);
 }
@@ -855,8 +862,15 @@ void resetConfig() {
     DEBUG_PRINTLN(F("Reset config"));
     char backupname[32];
     snprintf_P(backupname, sizeof(backupname), PSTR("/rst.%s"), &s_cfg_json[1]);
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::Guard mcoGuard;
+#endif
     WLED_FS.rename(s_cfg_json, backupname);
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::setReboot(true);
+#else
     doReboot = true;
+#endif
   }
 }
 
@@ -879,6 +893,9 @@ bool deserializeConfigFromFS() {
 }
 
 void serializeConfigToFS() {
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::Guard mcoGuard;
+#endif
   serializeConfigSec();
   backupConfig(); // backup before writing new config
 
@@ -1414,6 +1431,9 @@ bool deserializeConfigSec() {
 }
 
 void serializeConfigSec() {
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::Guard mcoGuard;
+#endif
   DEBUG_PRINTLN(F("Writing settings to /wsec.json..."));
 
   if (!requestJSONBufferLock(JSON_LOCK_CFG_SEC_SER)) return;

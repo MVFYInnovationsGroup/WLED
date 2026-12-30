@@ -1,5 +1,9 @@
 #define WLED_DEFINE_GLOBAL_VARS //only in one source file, wled.cpp!
 #include "wled.h"
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+#define MCO_STALL_IMPLEMENTATION
+#include "mco_stall.h"
+#endif
 #include "wled_ethernet.h"
 #ifdef ARDUINO_ARCH_ESP32
 #include "esp_efuse.h"
@@ -43,6 +47,9 @@ WLED::WLED()
 // turns all LEDs off and restarts ESP
 void WLED::reset()
 {
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::Guard mcoGuard;
+#endif
   briT16 = 0;
   #ifdef WLED_ENABLE_WEBSOCKETS
   ws.closeAll(1012);
@@ -132,7 +139,11 @@ void WLED::loop()
   {
     if (apActive) dnsServer.processNextRequest();
     #ifdef WLED_ENABLE_AOTA
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  { mco_stall::Guard mcoGuard; if (WLEDNetwork.isConnected() && aOtaEnabled && !otaLock && correctPIN) ArduinoOTA.handle(); }
+#else
     if (WLEDNetwork.isConnected() && aOtaEnabled && !otaLock && correctPIN) ArduinoOTA.handle();
+#endif
     #endif
     handleNightlight();
     yield();
@@ -356,6 +367,9 @@ void WLED::loop()
   loops++;
   lastRun = millis();
 #endif        // WLED_DEBUG
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::monitor.beat();
+#endif
 }
 
 #if WLED_WATCHDOG_TIMEOUT > 0
@@ -387,6 +401,9 @@ void WLED::disableWatchdog() {
 
 void WLED::setup()
 {
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::monitor.setup();
+#endif
   #if defined(ARDUINO_ARCH_ESP32) && defined(WLED_DISABLE_BROWNOUT_DET)
   WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0); //disable brownout detection
   #endif
@@ -1088,7 +1105,11 @@ void WLED::handleConnection()
         // Restart the host ESP32 after successful update
         // This is currently required to properly activate the new firmware on the ESP-Hosted co-processor
         // ESP.restart();
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::setReboot(true);
+#else
         doReboot = true; // schedule reboot
+#endif
       }
     }
   #endif

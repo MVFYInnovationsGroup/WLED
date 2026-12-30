@@ -1,5 +1,8 @@
 #include "wled.h"
 #include "mco_frame_clock.h"
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+#include "mco_stall.h"
+#endif
 
 #define JSON_PATH_STATE      1
 #define JSON_PATH_INFO       2
@@ -438,7 +441,11 @@ bool deserializeState(JsonObject root, byte callMode, byte presetId)
     if (presetsModifiedTime == 0) presetsModifiedTime = timein;
   }
 
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  if (root[F("psave")].isNull()) mco_stall::setReboot(root[F("rb")] | doReboot);
+#else
   if (root[F("psave")].isNull()) doReboot = root[F("rb")] | doReboot;
+#endif
 
   // do not allow changing main segment while in realtime mode (may get odd results else)
   if (!realtimeMode) strip.setMainSegmentId(root[F("mainseg")] | strip.getMainSegmentId()); // must be before realtimeLock() if "live"
@@ -550,6 +557,9 @@ bool deserializeState(JsonObject root, byte callMode, byte presetId)
   if (root.containsKey(F("rmcpal"))) {
     char fileName[32];
     sprintf_P(fileName, PSTR("/palette%d.json"), root[F("rmcpal")].as<uint8_t>());
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::Guard mcoGuard;
+#endif
     if (WLED_FS.exists(fileName)) WLED_FS.remove(fileName);
     loadCustomPalettes();
   }
@@ -894,6 +904,9 @@ void serializeInfo(JsonObject root)
   getTimeString(time);
   root[F("time")] = time;
 
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::writeInfo(root);
+#endif
   root[F("mcoDates")] = 1;
   root[F("mcoResume")] = 1;
   mco_frame::writeInfo(root);

@@ -1,4 +1,7 @@
 #include "wled.h"
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+#include "mco_stall.h"
+#endif
 
 /*
  * Physical IO
@@ -330,8 +333,15 @@ void handleButton()
 
       if (b == 0 && dur > WLED_LONG_AP) { // long press on button 0 (when released)
         if (dur > WLED_LONG_FACTORY_RESET) { // factory reset if pressed > 10 seconds
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::Guard mcoGuard;
+#endif
           WLED_FS.format();
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::setReboot(true);
+#else
           doReboot = true;
+#endif
         } else {
           WLED::instance().initAP(true);
         }

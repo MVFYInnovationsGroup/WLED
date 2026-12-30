@@ -3,10 +3,13 @@
 """The frame patches in this tree's wled00/, checked in place and on a host.
 
 The structural checks read wled00/ and find every hook where the frame
-patches put it. The staged checks build each mco/test/*_test.cpp marked
-"// mco-test: staged" against a copy of the wled00/ sources it needs, in a
-temporary directory with a mocked wled.h and a timer_layout.h cut from
-fcn_declare.h, and run it. Nothing is written into the tree.
+patches put it. Those of stall recovery also compare its files with upstream
+WLED at the commit in mco/BASE, through git: without git or that commit (a
+shallow clone) they fail, never skip. The staged checks build each
+mco/test/*_test.cpp marked "// mco-test: staged" against a copy of the
+wled00/ sources it needs, in a temporary directory with a mocked wled.h and
+a timer_layout.h cut from fcn_declare.h, and run it. Nothing is written into
+the tree.
 
 Run by mco/test.sh, or by hand from anywhere: python3 -B mco/test_staged.py
 """
@@ -36,6 +39,45 @@ def marker(path):
             found = re.match(r"// mco-test: *(.*)", line.rstrip("\n"))
             if found:
                 return found.group(1)
+    return None
+
+
+def upstream(filename):
+    """wled00/<filename> at the upstream commit in mco/BASE. Never skipped."""
+    base = (ROOT / "mco" / "BASE").read_text().split()[0]
+    try:
+        shown = subprocess.run(["git", "-C", str(ROOT), "show", f"{base}:wled00/{filename}"],
+                               capture_output=True, text=True)
+    except OSError as error:
+        raise AssertionError(f"git is needed to read upstream {filename}: {error}") from None
+    if shown.returncode:
+        raise AssertionError(f"cannot read upstream {filename} at {base} (a shallow clone?):\n"
+                             f"{shown.stderr}")
+    return shown.stdout
+
+
+# Stall recovery is opt-in. Every hook sits in a block of its own, and a
+# replaced line keeps its original in the #else branch.
+STALL = "#if defined(ESP32) && defined(MCO_STALL_RECOVERY)"
+STALL_INCLUDE = re.compile(re.escape(STALL) +
+                           r'\n(?:#define MCO_STALL_IMPLEMENTATION\n)?#include "mco_stall\.h"\n#endif\n')
+STALL_HOOK = re.compile(re.escape(STALL) + r"\n(?:  [^\n]*\n)+(?:#else\n([^\n]*\n))?#endif\n")
+# The files stall recovery hooks: their hook blocks (beside the include) and
+# the reboot requests (doReboot = ...) upstream has in them, every one of
+# which now goes through mco_stall::setReboot.
+RECOVERY = {
+    "button.cpp": (2, 1), "cfg.cpp": (5, 2), "file.cpp": (3, 0), "json.cpp": (3, 1),
+    "ota_update.cpp": (4, 2), "presets.cpp": (1, 0), "set.cpp": (4, 3), "util.cpp": (1, 0),
+    "wled.cpp": (5, 1), "wled_server.cpp": (5, 3),
+}
+
+
+def missing_from(original, edited):
+    """The first line of original that edited does not keep, in order, or None."""
+    lines = iter(edited.splitlines(keepends=True))
+    for number, line in enumerate(original.splitlines(keepends=True), 1):
+        if line not in lines:
+            return f"line {number}: {line!r}"
     return None
 
 
@@ -116,6 +158,40 @@ class FramePatches(unittest.TestCase):
         self.assertLess(ntp.index("mco_resume::startup().decide("),
                         ntp.rindex("    checkTimers();"))
         self.assertContains("presets.cpp", "mco_resume::wakePart(fdo")
+
+    def test_recovery_hooks(self):
+        hooked = sorted(path.name for path in WLED.glob("*.cpp")
+                        if "MCO_STALL_RECOVERY" in path.read_text())
+        self.assertEqual(hooked, sorted(RECOVERY))
+        for filename, (blocks, reboots) in RECOVERY.items():
+            with self.subTest(filename):
+                source = read(filename)
+                self.assertEqual(source.count('#include "mco_stall.h"'), 1)
+                self.assertEqual(source.count("mco_stall::setReboot("), reboots)
+                stripped, includes = STALL_INCLUDE.subn("", source)
+                self.assertEqual(includes, 1)
+                kept = []
+                stripped, hooks = STALL_HOOK.subn(
+                    lambda block: kept.append(block.group(1)) or block.group(1) or "", stripped)
+                self.assertEqual(hooks, blocks)
+                self.assertFalse("mco_stall" in stripped or "MCO_STALL_RECOVERY" in stripped,
+                                 "stall recovery code outside an opt-in block")
+                # Every reboot request is replaced, its original kept in #else.
+                self.assertEqual(sum("doReboot = " in line for line in kept if line), reboots)
+                self.assertEqual(source.count("doReboot = "), reboots)
+                # Stripping the opt-in blocks must yield every upstream
+                # statement, including the exact OTA condition and all
+                # existing reboot requests. Other features only insert.
+                original = upstream(filename)
+                self.assertEqual(original.count("doReboot = "), reboots)
+                self.assertIsNone(missing_from(original, stripped))
+        wled = read("wled.cpp")
+        self.assertEqual(wled.count("mco_stall::monitor.beat();"), 1)
+        self.assertLess(wled.index("lastRun = millis();"), wled.index("mco_stall::monitor.beat();"))
+        self.assertEqual(read("ota_update.cpp").count("mco_stall::Guard mcoGuard;"), 2)
+        self.assertEqual(read("file.cpp").count("mco_stall::FileGuard mcoGuard;"), 2)
+        self.assertContains("wled_server.cpp", "mco_stall::protectUpload(request);")
+        self.assertContains("json.cpp", "mco_stall::writeInfo(root);")
 
     def test_staged_programs(self):
         marked = sorted(path.name for path in TESTS.glob("*_test.cpp")

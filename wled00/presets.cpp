@@ -2,6 +2,9 @@
 #include "mco_frame_clock.h"
 #include "mco_dates.h"
 #include "mco_resume.h"
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+#include "mco_stall.h"
+#endif
 
 /*
  * Methods to handle saving and loading presets to/from the filesystem
@@ -110,6 +113,9 @@ void initPresetsFile()
   StaticJsonDocument<64> doc;
   JsonObject sObj = doc.to<JsonObject>();
   sObj.createNestedObject("0");
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::Guard mcoGuard;
+#endif
   File f = WLED_FS.open(fileName, "w");
   if (!f) {
     errorFlag = ERR_FS_GENERAL;

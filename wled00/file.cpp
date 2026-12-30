@@ -1,4 +1,7 @@
 #include "wled.h"
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+#include "mco_stall.h"
+#endif
 
 /*
  * Utility for SPIFFS filesystem
@@ -44,6 +47,9 @@ static File f; // don't export to other cpp files
 
 //wrapper to find out how long closing takes
 void closeFile() {
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::FileGuard mcoGuard;
+#endif
   #ifdef WLED_DEBUG_FS
     DEBUGFS_PRINT(F("Close -> "));
     uint32_t s = millis();
@@ -275,6 +281,9 @@ bool writeObjectToFileUsingId(const char* file, uint16_t id, const JsonDocument*
 
 bool writeObjectToFile(const char* file, const char* key, const JsonDocument* content)
 {
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::FileGuard mcoGuard;
+#endif
   uint32_t s = 0; //timing
   #ifdef WLED_DEBUG_FS
     DEBUGFS_PRINTF("Write to %s with key %s >>>\n", file, (key==nullptr)?"nullptr":key);
@@ -503,6 +512,9 @@ bool handleFileRead(AsyncWebServerRequest* request, String path){
 
 // copy a file, delete destination file if incomplete to prevent corrupted files
 bool copyFile(const char* src_path, const char* dst_path) {
+#if defined(ESP32) && defined(MCO_STALL_RECOVERY)
+  mco_stall::Guard mcoGuard;
+#endif
   DEBUG_PRINTF("copyFile from %s to %s\n", src_path, dst_path);
   if(!WLED_FS.exists(src_path)) {
    DEBUG_PRINTLN(F("file not found"));
