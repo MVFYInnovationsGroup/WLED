@@ -1,6 +1,7 @@
 #include "wled.h"
 #include "mco_frame_clock.h"
 #include "mco_dates.h"
+#include "mco_resume.h"
 #include "wled_ethernet.h"
 #include "bus_wrapper.h"
 

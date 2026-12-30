@@ -1,6 +1,7 @@
 #include "wled.h"
 #include "mco_frame_clock.h"
 #include "mco_dates.h"
+#include "mco_resume.h"
 
 /*
  * Methods to handle saving and loading presets to/from the filesystem
@@ -186,6 +187,9 @@ void handlePresets()
     tmpMode = CALL_MODE_NO_NOTIFY;
     if (!bri && !presetErrFlag && mco_dates::canWake(fdo, strip.getSegmentsNum())) fdo["on"] = true;
   }
+  if (!bri && !presetErrFlag && mco_resume::startup().waiting() &&
+      mco_resume::wakePart(fdo, strip.getSegmentsNum(),
+                           [](size_t i) { strip.getSegment(i).on = false; })) fdo["on"] = true;
   // only reset errorflag if previous error was preset-related
   if ((errorFlag == ERR_NONE) || (errorFlag == ERR_FS_PLOAD)) errorFlag = presetErrFlag;
 

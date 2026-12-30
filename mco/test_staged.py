@@ -48,6 +48,7 @@ STAGED = {
     "staged_test.cpp": ("-isystem", ["playlist.cpp", "mco_frame_plan.h", "mco_frame_clock.h",
                                      "mco_frame_play.h", "wled.h"]),
     "dates_test.cpp": ("-I", ["mco_dates.h", "timer_layout.h"]),
+    "resume_test.cpp": ("-I", ["mco_resume.h", "timer_layout.h"]),
 }
 
 
@@ -105,6 +106,16 @@ class FramePatches(unittest.TestCase):
     def test_dates_hooks(self):
         self.assertContains("cfg.cpp", "mco_dates::read(timer, ::timers.back())")
         self.assertContains("ntp.cpp", "dates.tick(timers")
+
+    def test_resume_hooks(self):
+        ntp = read("ntp.cpp")
+        # Observe the untouched startup state before any timer can run, and
+        # let a timer due this minute replace the recovered action.
+        self.assertLess(ntp.index("mco_resume::startup().observe("),
+                        ntp.index("mco_resume::startup().decide("))
+        self.assertLess(ntp.index("mco_resume::startup().decide("),
+                        ntp.rindex("    checkTimers();"))
+        self.assertContains("presets.cpp", "mco_resume::wakePart(fdo")
 
     def test_staged_programs(self):
         marked = sorted(path.name for path in TESTS.glob("*_test.cpp")

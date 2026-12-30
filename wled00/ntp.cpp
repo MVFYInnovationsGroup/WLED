@@ -2,6 +2,7 @@
 #include "wled.h"
 #include "mco_frame_clock.h"
 #include "mco_dates.h"
+#include "mco_resume.h"
 #include "fcn_declare.h"
 #include "asyncDNS.h"
 #include <memory>
@@ -190,11 +191,21 @@ void handleTime() {
     toki.printTime(toki.getTime());
     #endif
     updateLocalTime();
+    mco_resume::startup().observe(turnOnAtBoot, bootPreset, bri);
     if (mco_frame::synced()) {
       static mco_dates::Clock dates;
       const uint8_t slot = dates.tick(timers, toki.second() / 60, mco_frame::uptimeSeconds() - 1,
           !doReboot && !realtimeMode && !nightlightActive && currentPlaylist < 0);
       if (slot && !doReboot) applyPreset(slot, mco_dates::callMode);
+      if (mco_resume::startup().decide(
+              !slot && !doReboot && !realtimeMode && !nightlightActive && currentPlaylist < 0)) {
+        const mco_resume::Local now{hour(localTime) * 60 + minute(localTime), weekdayMondayFirst(),
+            year(localTime), month(localTime), day(localTime)};
+        const uint8_t last = mco_resume::lastAction(timers, now, toki.second() / 60,
+            sunrise ? hour(sunrise) * 60 + minute(sunrise) : -1,
+            sunset ? hour(sunset) * 60 + minute(sunset) : -1);
+        if (last) applyPreset(last);
+      }
     }
     checkTimers();
     checkCountdown();
