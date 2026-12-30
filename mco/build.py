@@ -392,7 +392,9 @@ def verify_image(board, image, partitions, host, installed=None, update=None,
     """Check a built image and return its manifest. host is the relay host a
     cloud or secure image must name, or None for open."""
     # The project's decision record: per-board token images are dropped, and
-    # a credential never sits in a firmware image.
+    # a credential never sits in a firmware image. This catches only the
+    # macro's name, in an image that spells it out; it cannot recognise a
+    # credential's own bytes. write_private_header refuses the value itself.
     if b"DEVICE_TOKEN" in image:
         raise ValueError("The image names a device token. A credential never sits in a firmware image.")
     profile = PROFILES[board]
@@ -732,8 +734,11 @@ def cmd_build(args, parser):
 def write_out(out, build, image, manifest, *, shared, first_install):
     out.mkdir(mode=0o700)
     (out / "firmware.bin").write_bytes(image)
-    (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    text = (json.dumps(manifest, indent=2) + "\n").encode()
+    (out / "manifest.json").write_bytes(text)
+    # Every file written out, the manifest too: it names the image's inputs.
     sums = manifest["imageSHA256"] + "  firmware.bin\n"
+    sums += hashlib.sha256(text).hexdigest() + "  manifest.json\n"
     # The first install over USB: bootloader, layout and app in one file. It
     # has nothing about a particular box, so it suits any number of them. Only
     # shared builds may produce it.

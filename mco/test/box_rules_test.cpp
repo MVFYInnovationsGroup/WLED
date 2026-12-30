@@ -58,7 +58,6 @@ const char* const wledRoutes[] = {
 const char* const updatePaths[] = {"/update", "/UPDATE/x", "/Update", "/uPdAtE", "/updatex", "/update/",
                                    "/update?x", "/updatebootloader"};
 
-// The case names below are those of the plan's Task 11.
 
 void update_paths_refused_even_from_loopback() {
   for (const char* url : updatePaths)

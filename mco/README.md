@@ -48,7 +48,8 @@ table, that it fits its OTA slot, and the capabilities its flavour must and
 must not have. It prints the headroom left in the slot; CI fails an image
 with less than 32 KiB of it and warns under 64 KiB.
 `--out` writes `firmware.bin`, `manifest.json`, `SHA256SUMS` and, for a shared
-first install, `factory.bin`. No device is ever flashed.
+first install, `factory.bin`. `SHA256SUMS` lists each of the others. No device
+is ever flashed.
 
 No image carries a credential, and no build path puts one in. Each board makes
 its own credential when it is first registered and keeps it in its own

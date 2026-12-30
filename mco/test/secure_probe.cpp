@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: EUPL-1.2
 // mco-test: -lcrypto
-// A virtual box for test/secure_box_probe.dart: the real server, keys and
-// phone list, in front of the simulator.
+// A virtual box for the interop test of the app's client: the real server,
+// keys and phone list, in front of the simulator.
 // Usage: secure_probe PORT SIMULATOR_PORT MAC FOLDER [power]
 //    or: secure_probe relay SIMULATOR_PORT MAC FOLDER TOKEN HOME_PORT
 // The second one is the same box reached through the relay. stdin and stdout
-// then carry its decrypted connection (cloud/power/sealed-interop.mjs).
+// then carry its decrypted connection, for the relay's interop test of
+// sealed sessions.
 #include <chrono>
 #include <csignal>
 #include <cstdio>

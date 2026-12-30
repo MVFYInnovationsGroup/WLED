@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
-// Virtual controller for cloud/power/tunnel-interop.mjs. stdin and stdout
-// carry the decrypted relay connection. argv[1] is the simulator's port.
+// Virtual controller for the relay's interop test of the tunnel. stdin and
+// stdout carry the decrypted relay connection. argv[1] is the simulator's port.
 #include <arpa/inet.h>
 #include <chrono>
 #include <cstdio>

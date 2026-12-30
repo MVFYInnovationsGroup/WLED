@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
-// c++ -std=c++17 -Wall -Wextra -Werror tests/power_test.cpp -o /tmp/mco-power-test
+// McoPower's zones, their lighting and the timers it keeps (Lighting.h).
+// Built and run by mco/test.sh.
 #include <cassert>
 #include <string>
 #include "Lighting.h"
@@ -416,8 +417,8 @@ void persistenceTests() {
   siblings.tick(120000);
   assert(siblings.writes == 2 && !siblings.zones[1].on && siblings.flash.bytes.empty());
 
-  // Unknown versions, truncated/trailing/corrupt records and another
-  // board/kit never authorize a state change.
+  // Unknown versions, truncated/trailing/corrupt records and a record bound
+  // to another board never authorize a state change.
   for (unsigned i = 0; i < stored.size() + 3; ++i) {
     House corrupt;
     corrupt.flash.bytes = stored;

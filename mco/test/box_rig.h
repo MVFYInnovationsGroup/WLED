@@ -92,7 +92,7 @@ struct Pair {
 };
 
 // The phone's side, small on purpose. The app's own client is checked against
-// this box in secure_box_probe.dart.
+// this box through secure_probe.cpp.
 struct Phone_ {
   const Pair& me;
   Cipher<C> send, receive;
@@ -170,7 +170,7 @@ struct Phone_ {
   }
 };
 
-// Signs releases the way cloud/power/box-update.mjs does.
+// Signs releases the way the release tooling does.
 struct Signer {
   EVP_PKEY* key = EVP_EC_gen("P-256");
   uint8_t pub[65];

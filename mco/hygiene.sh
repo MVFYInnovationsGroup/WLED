@@ -5,6 +5,8 @@
 # and by hand from the repository root:
 #
 #   bash mco/hygiene.sh messages [RANGE]   commit messages carry no AI attribution
+#                                          and no Co-authored-by or Signed-off-by
+#                                          trailer, in any case
 #   bash mco/hygiene.sh tree               no credential names or key blocks in the tree
 #
 # RANGE is a git revision range; the default is <commit in mco/BASE>..HEAD, so
@@ -34,9 +36,9 @@ check_messages() {
   fi
   log="$(git log --format='%h %s%n%b' "$range")"
   status=0
-  hits="$(grep -inE 'Co-Authored-By: Claude|Generated with|noreply@anthropic\.com' <<<"$log")" || status=$?
+  hits="$(grep -inE '^[[:space:]]*(Co-authored-by|Signed-off-by):|Co-Authored-By: Claude|Generated with|noreply@anthropic\.com' <<<"$log")" || status=$?
   if [ "$status" -eq 0 ]; then
-    printf 'AI attribution in commit messages of %s:\n%s\n' "$range" "$hits" >&2
+    printf 'AI attribution or a trailer in commit messages of %s:\n%s\n' "$range" "$hits" >&2
     return 1
   elif [ "$status" -ne 1 ]; then
     echo "messages: grep failed with status $status" >&2

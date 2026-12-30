@@ -20,7 +20,10 @@
 #                                 mbedTLS in $MCO_MBEDTLS_PREFIX, with these flags
 #                                 added, and run that too. Without the library
 #                                 the file is skipped, or the script fails when
-#                                 MCO_REQUIRE_MBEDTLS=1.
+#                                 MCO_REQUIRE_MBEDTLS=1. With it set, the script
+#                                 also fails unless every marked file ran on
+#                                 mbedTLS, noise_test.cpp and secure_test.cpp
+#                                 among them.
 #
 # The count printed after PASS is static: the number of CHECK( and assert(
 # statements in the source (the tests are single main()s with no case counter).
@@ -98,6 +101,9 @@ run() { # run FILE LABEL BINARY [ARGS...]
 
 shopt -s nullglob
 tests=(mco/test/*_test.cpp)
+# The box's crypto: these must run on mbedTLS when MCO_REQUIRE_MBEDTLS=1.
+mbedtls_required=(mco/test/noise_test.cpp mco/test/secure_test.cpp)
+staged=() mbedtls_marked=() mbedtls_ran=()
 probe_sources=(mco/test/*_probe.cpp)
 pytests=(mco/test_*.py)
 
@@ -118,7 +124,9 @@ fi
 for src in ${tests[@]+"${tests[@]}"}; do
   name="$(basename "$src" .cpp)"
   flags="$(marker mco-test "$src")"
+  if [[ -n "$(marker mco-test-mbedtls "$src")" ]]; then mbedtls_marked+=("$src"); fi
   if [[ "$flags" == staged ]]; then
+    staged+=("$src")
     echo "Staged: $src (built by mco/test_staged.py)"
     continue
   fi
@@ -138,6 +146,7 @@ for src in ${tests[@]+"${tests[@]}"}; do
         "-I$MCO_MBEDTLS_PREFIX/include" "-L$MCO_MBEDTLS_PREFIX/lib" -lmbedcrypto \
         ${mbed_flags[@]+"${mbed_flags[@]}"}
       run "$src" "$src (mbedTLS)" "$out/$name-mbed" ${args[@]+"${args[@]}"}
+      mbedtls_ran+=("$src")
     elif [[ "${MCO_REQUIRE_MBEDTLS:-}" == 1 ]]; then
       echo "mbedTLS is required (MCO_REQUIRE_MBEDTLS=1) but MCO_MBEDTLS_PREFIX has no headers: $src" >&2
       exit 1
@@ -146,6 +155,32 @@ for src in ${tests[@]+"${tests[@]}"}; do
     fi
   fi
 done
+
+# Nothing else builds a staged test.
+if [[ ${#staged[@]} -gt 0 && ! -f mco/test_staged.py ]]; then
+  echo "Marked staged, but mco/test_staged.py, which builds them, is missing: ${staged[*]}" >&2
+  exit 1
+fi
+
+# When mbedTLS is required, every marked file ran on it, the box's crypto
+# among them: a marker removed or a file staged would otherwise skip it.
+if [[ "${MCO_REQUIRE_MBEDTLS:-}" == 1 ]]; then
+  for need in "${mbedtls_required[@]}"; do
+    found=0
+    for ran in ${mbedtls_ran[@]+"${mbedtls_ran[@]}"}; do
+      if [[ "$ran" == "$need" ]]; then found=1; fi
+    done
+    if [[ $found -eq 0 ]]; then
+      echo "mbedTLS is required (MCO_REQUIRE_MBEDTLS=1) but $need did not run on it" >&2
+      exit 1
+    fi
+  done
+  if [[ ${#mbedtls_ran[@]} -ne ${#mbedtls_marked[@]} ]]; then
+    printf 'mbedTLS is required (MCO_REQUIRE_MBEDTLS=1) but %s of these %s marked files ran on it: %s\n' \
+      "${#mbedtls_ran[@]}" "${#mbedtls_marked[@]}" "${mbedtls_marked[*]}" >&2
+    exit 1
+  fi
+fi
 
 # Probes are the box's side of the interop tests of other repositories. Here
 # they only have to build.

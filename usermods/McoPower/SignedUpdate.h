@@ -11,7 +11,8 @@
 //   112 signing key: 0 main, 1 spare. Then three zero bytes.
 //   116 SHA-256 of the server it uses, as "host:port"
 //   148 ECDSA P-256 signature over the 148 bytes before it, r and s
-// Numbers are big-endian. cloud/power/box-update.mjs makes these files.
+// Numbers are big-endian. The release tooling makes these files and signs
+// them offline.
 #include "Noise.h"
 
 namespace mco_power {

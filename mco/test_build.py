@@ -406,6 +406,23 @@ class BuildTests(unittest.TestCase):
                  if path.is_file() and forbidden.search(path.read_bytes())]
         self.assertEqual(found, [])
 
+    def test_sha256sums_lists_every_file_written_out(self):
+        image = sample(PROFILES[OCTA].release(True), size=16) + b"firmware"
+        manifest = {"imageSHA256": hashlib.sha256(image).hexdigest(), "board": "x"}
+        for shared, first_install, names in ((True, True, ["firmware.bin", "manifest.json", "factory.bin"]),
+                                             (True, False, ["firmware.bin", "manifest.json"]),
+                                             (False, True, ["firmware.bin", "manifest.json"])):
+            with tempfile.TemporaryDirectory() as tmp:
+                built, out = Path(tmp) / "build", Path(tmp) / "out"
+                built.mkdir()
+                (built / "firmware.factory.bin").write_bytes(bytes(0x10000) + image)
+                build.write_out(out, built, image, manifest, shared=shared, first_install=first_install)
+                listed = [line.split("  ", 1) for line in (out / "SHA256SUMS").read_text().splitlines()]
+                self.assertEqual([name for _, name in listed], names)
+                for digest, name in listed:
+                    self.assertEqual(digest, hashlib.sha256((out / name).read_bytes()).hexdigest(), name)
+                self.assertEqual(sorted(p.name for p in out.iterdir()), sorted(names + ["SHA256SUMS"]))
+
     def test_the_secure_mark_is_the_one_a_box_looks_for(self):
         # OtherSlot.h's mark, with its NUL, and only the lock includes it, so
         # only a secure image can carry it.
