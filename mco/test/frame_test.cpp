@@ -113,7 +113,35 @@ static void checkLongLoop() {
   assert(stepAt(steps, 100, plan.position(8589933999ULL).tick) == 99);
 }
 
+// Stock WLED asks for the time every 42,000 s (ntp.cpp NTP_SYNC_INTERVAL).
+// A frame group or a dated start needs a fresher clock, but a failed lookup
+// pauses by (interval - 300 s), so no interval may be 300 s or less.
+constexpr uint32_t stockNtp = 42000;
+
+static void ntp_interval_stock_without_group() {
+  assert(ntpPollSeconds(false, false, stockNtp) == 42000);
+}
+
+static void ntp_interval_with_group() {
+  assert(ntpPollSeconds(true, false, stockNtp) == 600);
+  assert(ntpPollSeconds(true, true, stockNtp) == 600);
+}
+
+static void ntp_interval_with_one_time_date() {
+  assert(ntpPollSeconds(false, true, stockNtp) == 600);
+}
+
+static void ntp_interval_always_above_retry_pause() {
+  for (bool grouped : {false, true})
+    for (bool dated : {false, true})
+      assert(ntpPollSeconds(grouped, dated, stockNtp) > 300);
+}
+
 int main() {
+  ntp_interval_stock_without_group();
+  ntp_interval_with_group();
+  ntp_interval_with_one_time_date();
+  ntp_interval_always_above_retry_pause();
   checkPlan();
   checkTime();
   checkLongLoop();

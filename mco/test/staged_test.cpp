@@ -498,5 +498,11 @@ int main() {
   checkWall(249, 79);
   checkJoined(230, 92, 1);
   checkJoined(213, 65, 3);
+  // The configured plan (above) is a group: ask for the time often.
+  assert(mco_frame::grouped() && mco_frame::ntpInterval(false, 42000) == 600);
+  obj["mcoFrame"] = "";
+  mco_frame::configure(obj);
+  assert(!mco_frame::grouped() && mco_frame::ntpInterval(false, 42000) == 42000);
+  assert(mco_frame::ntpInterval(true, 42000) == 600);
   puts("Staged WLED clock checks passed");
 }

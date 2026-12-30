@@ -25,7 +25,13 @@ static IPAddress ntpServerIP;
  * Acquires time from NTP server
  */
 //#define WLED_DEBUG_NTP
-#define NTP_SYNC_INTERVAL 600UL
+#define NTP_SYNC_INTERVAL 42000UL //Get fresh NTP time about twice per day
+
+// Frames and dated starts need a fresher clock than stock (mco_frame_plan.h).
+static uint32_t ntpSyncSeconds()
+{
+  return mco_frame::ntpInterval(mco_dates::any(timers), NTP_SYNC_INTERVAL);
+}
 
 static Timezone* tz;
 
@@ -217,7 +223,7 @@ void handleNetworkTime()
 {
   static std::shared_ptr<AsyncDNS> ntpDNSlookup;
   
-  if (ntpEnabled && ntpConnected && millis() - ntpLastSyncTime > (1000*NTP_SYNC_INTERVAL) && WLED_CONNECTED)
+  if (ntpEnabled && ntpConnected && millis() - ntpLastSyncTime > (1000*ntpSyncSeconds()) && WLED_CONNECTED)
   {
     if (millis() - ntpPacketSentTime > 10000)
     {
@@ -257,7 +263,7 @@ void handleNetworkTime()
               // Retry
               ntpDNSlookup = AsyncDNS::query(ntpServerName, ntpDNSlookup);
             }
-            ntpLastSyncTime = millis() - (1000*NTP_SYNC_INTERVAL - 300000); // pause for 5 minutes
+            ntpLastSyncTime = millis() - (1000*ntpSyncSeconds() - 300000); // pause for 5 minutes
             break;
         }
       }

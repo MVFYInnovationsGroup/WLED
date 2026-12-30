@@ -11,6 +11,17 @@ constexpr uint8_t maxPages = 41;
 constexpr uint32_t maxPageTicks = 100U * 42949670U;
 constexpr unsigned maxBytes = 2 + maxPages * (sizeof(":250,4294967000,ffffffff") - 1);
 
+// Seconds between NTP requests. A frame group or a one-time date needs a
+// clock that has not drifted far since the last answer; everything else
+// keeps WLED's own interval. A failed lookup pauses by (interval - 300 s)
+// (ntp.cpp), so the fast interval must stay above 300.
+constexpr uint32_t fastNtpSeconds = 600;
+static_assert(fastNtpSeconds > 300, "a failed lookup subtracts 300 s");
+
+constexpr uint32_t ntpPollSeconds(bool grouped, bool dated, uint32_t stock) {
+  return grouped || dated ? fastNtpSeconds : stock;
+}
+
 struct Page {
   uint8_t slot;
   uint32_t ticks;

@@ -113,6 +113,18 @@ inline Config& settings() {
   return cfg;
 }
 
+// A frame group is configured when the plan lists at least one page.
+inline bool grouped() {
+  return settings().plan.count != 0;
+}
+
+// Seconds between NTP requests. The caller passes the stock interval and
+// whether any one-time date is set (mco_dates::any), so this header need not
+// know the Timer layout.
+inline uint32_t ntpInterval(bool dated, uint32_t stock) {
+  return ntpPollSeconds(grouped(), dated, stock);
+}
+
 inline const char* configuration() {
   return settings().text;
 }

@@ -131,8 +131,15 @@ class FramePatches(unittest.TestCase):
 
     def test_clock_hooks(self):
         ntp = read("ntp.cpp")
-        for hook in ("mco_frame::recordResponse()", "#define NTP_SYNC_INTERVAL 600UL"):
+        # The stock define stays (upstream ntp.cpp:25); the frame clock only
+        # shortens the interval, through one helper used at both sites
+        # (upstream ntp.cpp:201,241).
+        for hook in ("mco_frame::recordResponse()",
+                     "#define NTP_SYNC_INTERVAL 42000UL //Get fresh NTP time about twice per day",
+                     "mco_frame::ntpInterval(mco_dates::any(timers), NTP_SYNC_INTERVAL)"):
             self.assertEqual(ntp.count(hook), 1, hook)
+        self.assertEqual(ntp.count("1000*ntpSyncSeconds()"), 2)
+        self.assertEqual(ntp.count("NTP_SYNC_INTERVAL"), 2)
         # Only a real NTP response stamps the clock, never a DNS retry.
         self.assertContains("ntp.cpp",
                             "  toki.setTime(departed, TOKI_TS_NTP);\n  mco_frame::recordResponse();\n")

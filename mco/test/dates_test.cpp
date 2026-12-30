@@ -79,5 +79,9 @@ int main() {
   assert(!Clock().tick({event(2, kickoff), end}, kickoff + 2, 100, true));
   assert(!Clock().tick({start, start, end}, kickoff, 10, true));
   assert(!Clock().tick({start, start, end}, kickoff + 1, 10, true));
+  // The NTP interval stays fast only while a one-time date exists.
+  assert(!mco_dates::any({}));
+  assert(!mco_dates::any({event(2, 0), event(251, kickoff)}));
+  assert(mco_dates::any({start}) && mco_dates::any({Timer(1, 8, 0, 0), end}));
   std::puts("Exact dates and restart checks passed");
 }

@@ -49,6 +49,14 @@ inline void read(JsonObject row, Timer& t) {
   t.mcoOnce = at;
 }
 
+// True while any row carries a one-time date (set only by read() above).
+inline bool any(const std::vector<Timer>& rows) {
+  for (const Timer& row : rows) {
+    if (row.mcoOnce) return true;
+  }
+  return false;
+}
+
 inline void write(JsonObject row, const Timer& t) {
   if (t.mcoOnce) row["mcoOnce"] = t.mcoOnce;
   if (t.mcoUntil) row["mcoUntil"] = t.mcoUntil;
