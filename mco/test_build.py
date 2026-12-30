@@ -862,6 +862,14 @@ class BuildTests(unittest.TestCase):
         self.assertIn("actions/cache/save@v4", workflow)
         self.assertIn("32768", workflow)
         self.assertIn("65536", workflow)
+        # After a pioarduino build the device toolchain is installed, so its
+        # mbedTLS version check must run there and must not skip.
+        firmware = workflow[workflow.index("\n  firmware:\n"):]
+        step = re.search(r"\n      - name: [^\n]*\n        if: matrix\.toolchain == 'pioarduino'\n"
+                         r"        run: MCO_REQUIRE_PIO_MBEDTLS=1 python3 -B mco/test_mbedtls_version\.py\n",
+                         firmware)
+        self.assertIsNotNone(step)
+        self.assertLess(firmware.index("python3 -B mco/build.py build"), step.start())
 
 
 class IniTests(unittest.TestCase):

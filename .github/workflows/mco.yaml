@@ -215,6 +215,14 @@ jobs:
       - name: Verify the build directory
         run: python3 -B mco/build.py verify --env "$ENV" --build-dir ".pio/build/$ENV"
 
+      # The build installed the device toolchain, so here its mbedTLS must be
+      # the version the mbedtls job tests (mco/mbedtls.version), and the check
+      # fails instead of skipping. The stock platform of the open envs has no
+      # McoPower to check.
+      - name: The device toolchain ships mco/mbedtls.version
+        if: matrix.toolchain == 'pioarduino'
+        run: MCO_REQUIRE_PIO_MBEDTLS=1 python3 -B mco/test_mbedtls_version.py
+
       - name: Report the headroom
         run: |
           set -euo pipefail
