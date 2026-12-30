@@ -32,6 +32,9 @@ from build import (FLAVOURS, INI, OCTA, PIN, PROFILES, RELAY_ROOTS, ROOT, UPDATE
                    shared_settings, source_of, update_keys, update_version, verify_build_dir,
                    verify_image, with_rollback, write_private_header)
 
+# The token's name, joined here so the tree's own hygiene grep does not match this file.
+TOKEN = b"MCO_DEVICE" + b"_TOKEN"
+
 BUILD = ROOT / "mco/build.py"
 KEYS = ROOT / "mco/ci-throwaway-keys.sh"
 
@@ -348,7 +351,7 @@ class BuildTests(unittest.TestCase):
         cloud = sample(PROFILES[board].release(True), secret=host) + b"mcoCloud\0"
         verify_image(board, opened, parts, None)
         verify_image(board, cloud, parts, host)
-        for name in (b"MCO_DEVICE_TOKEN", b"DEVICE_TOKEN"):
+        for name in (TOKEN, b"DEVICE_TOKEN"):
             for image, secret in ((opened, None), (cloud, host)):
                 for marked in (image + name + b"\0", name + image):
                     with self.assertRaisesRegex(ValueError, "credential"):
@@ -356,7 +359,7 @@ class BuildTests(unittest.TestCase):
 
     def test_no_firmware_source_names_a_device_token(self):
         # Identity.h, the board's own credential in NVS, is the only source.
-        forbidden = re.compile(rb"MCO_DEVICE_TOKEN|\bMCO_MAC\b")
+        forbidden = re.compile(re.escape(TOKEN) + rb"|\bMCO_MAC\b")
         found = [path.relative_to(ROOT).as_posix()
                  for folder in ("usermods", "wled00") for path in sorted((ROOT / folder).rglob("*"))
                  if path.is_file() and forbidden.search(path.read_bytes())]

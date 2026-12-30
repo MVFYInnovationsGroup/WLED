@@ -47,10 +47,9 @@ check_messages() {
 
 check_tree() {
   local status=0 hits
-  # This script and the README hold the patterns themselves. build.py refuses
-  # an image that names a device token, and test_build.py tests that refusal.
+  # Only this script and the README hold the patterns themselves.
   hits="$(git grep -nE 'MCO_DEVICE_TOKEN|PRIVATE KEY|BEGIN EC PRIVATE' -- \
-    ':!mco/README.md' ':!mco/hygiene.sh' ':!mco/build.py' ':!mco/test_build.py')" || status=$?
+    ':!mco/README.md' ':!mco/hygiene.sh')" || status=$?
   if [ "$status" -eq 0 ]; then
     printf '%s\ntree: forbidden text found\n' "$hits" >&2
     return 1
