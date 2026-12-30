@@ -20,6 +20,52 @@ namespace mco_power {
 
 constexpr uint16_t securePort = 5380;
 
+// Who holds one of the port's connections. A connection is a stranger until
+// its handshake names a phone on the list.
+enum class Peer : uint8_t { Roster, Other };
+struct SlotView {
+  bool used;
+  Peer peer;
+  uint32_t idle;  // milliseconds since it last did something
+};
+constexpr unsigned secureSlots = 4, maxOtherSlots = 2;
+// A stranger's session idles out sooner than a phone's on the list.
+constexpr uint32_t otherIdleMillis = 15000;
+
+// The slot for a new connection, which is always a stranger's, or -1 to close
+// it at once. A phone on the list is never pushed out, and strangers never
+// hold more than maxOtherSlots: past that a stranger pushes out the stranger
+// idle longest.
+inline int pickSlot(const SlotView (&slots)[secureSlots]) {
+  unsigned others = 0;
+  int free = -1, oldest = -1;
+  for (int i = 0; i < int(secureSlots); ++i) {
+    const SlotView& s = slots[i];
+    if (!s.used) {
+      if (free < 0) free = i;
+    } else if (s.peer == Peer::Other) {
+      ++others;
+      if (oldest < 0 || s.idle > slots[oldest].idle) oldest = i;
+    }
+  }
+  return free >= 0 && others < maxOtherSlots ? free : oldest;
+}
+
+// One connection's addresses and WLED's setup AP, all IPv4 in network order.
+struct ApView {
+  bool known;  // both of the connection's addresses could be read
+  uint32_t local, peer, ap, mask;  // ap is 0 while the AP is down
+};
+// Whether a connection may have come over the setup AP. The network stack
+// takes a packet for any of the box's addresses on any of its networks, so a
+// phone on the AP can dial the box's home address too: the phone's own
+// address says which network it is on. What is not known counts as the AP.
+inline bool viaSetupAp(const ApView& v) {
+  if (!v.known) return true;
+  if (!v.ap) return false;
+  return v.local == v.ap || (v.peer & v.mask) == (v.ap & v.mask);
+}
+
 // `Clock` supplies static uint32_t uptime(), in milliseconds, and
 // static bool stopping(), checked while waiting. Clock::Guard keeps the relay's
 // worker out of the box while it exists.
@@ -73,18 +119,23 @@ public:
   }
 };
 
-template <class Clock, class Local, class Crypto, class Store, class Policy, class Flash>
+// `LocalAddress` supplies static bool isSetupAp(int fd): whether a connection
+// came in on WLED's own setup network.
+template <class Clock, class LocalAddress, class Local, class Crypto, class Store, class Policy, class Flash>
 class SecureServer {
   using Socket = BoxSocket<Clock>;
   using Box = SecureBox<BoxWire, Local, Crypto, Store, Policy, Flash>;
-  static constexpr unsigned slots = 4;
+  static constexpr unsigned slots = secureSlots;
   // The handshake must start soon. An idle phone may keep its connection.
   static constexpr uint32_t startMillis = 4000, idleMillis = 90000, serveMillis = 12000;
   struct Slot {
     Socket socket;
     SecureSession<BoxWire, Crypto> session;
     uint32_t used = 0;
-    void close() { session.close(); socket.close(); }
+    // Who holds it, as of the port's last turn with the box: waiting and
+    // taking a connection read this and leave the box alone.
+    Peer peer = Peer::Other;
+    void close() { session.close(); socket.close(); peer = Peer::Other; }
   };
   Slot slots_[slots];
   Box& box_;
@@ -92,23 +143,30 @@ class SecureServer {
   SecureBuffers& buffers_;
   int listener_ = -1;
 
+  // Read under Clock::Guard: the list is the relay worker's too.
+  Peer peerOf(const Slot& s) const {
+    return s.session.opened() && !s.session.invited() && box_.access(s.session.phone()) != Access::Unknown
+        ? Peer::Roster : Peer::Other;
+  }
   void accept_() {
     const int fd = ::accept(listener_, nullptr, nullptr);
     if (fd < 0) return;
-    if (fd >= int(FD_SETSIZE) || fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK) < 0) { ::close(fd); return; }
+    // WLED opens its setup AP when it starts without Wi-Fi (const.h:291,
+    // wled.h:352), with a password printed in its source (const.h:48).
+    // Nobody on it reaches the box.
+    if (fd >= int(FD_SETSIZE) || LocalAddress::isSetupAp(fd) ||
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK) < 0) { ::close(fd); return; }
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    // Strangers push out strangers first, then the phone idle for longest.
     const uint32_t now = Clock::uptime();
-    Slot* pick = nullptr;
-    for (Slot& s : slots_) {
-      if (s.socket.fd() < 0) { pick = &s; break; }
-      if (!pick || (pick->session.opened() && !s.session.opened()) ||
-          (pick->session.opened() == s.session.opened() && now - s.used > now - pick->used)) pick = &s;
-    }
-    pick->close();
-    pick->socket.use(fd);
-    pick->used = now;
+    SlotView view[slots];
+    for (unsigned i = 0; i < slots; ++i) view[i] = {slots_[i].socket.fd() >= 0, slots_[i].peer, uint32_t(now - slots_[i].used)};
+    const int at = pickSlot(view);
+    if (at < 0) { ::close(fd); return; }
+    Slot& pick = slots_[at];
+    pick.close();
+    pick.socket.use(fd);
+    pick.used = now;
   }
 public:
   SecureServer(Box& box, Local& local, SecureBuffers& buffers) : box_(box), local_(local), buffers_(buffers) {}
@@ -119,6 +177,12 @@ public:
     listener_ = -1;
   }
   bool listening() const { return listener_ >= 0; }
+  // The port it listens on, 0 when it does not.
+  uint16_t port() const {
+    sockaddr_in at{};
+    socklen_t size = sizeof(at);
+    return listener_ >= 0 && getsockname(listener_, reinterpret_cast<sockaddr*>(&at), &size) == 0 ? ntohs(at.sin_port) : 0;
+  }
   bool begin(uint16_t port) {
     stop();
     listener_ = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -140,7 +204,8 @@ public:
     const uint32_t now = Clock::uptime();
     for (Slot& s : slots_) {
       if (s.socket.fd() < 0) continue;
-      if (now - s.used >= (s.session.opened() ? idleMillis : startMillis)) { s.close(); continue; }
+      const uint32_t idle = !s.session.opened() ? startMillis : s.peer == Peer::Roster ? idleMillis : otherIdleMillis;
+      if (now - s.used >= idle) { s.close(); continue; }
       FD_SET(s.socket.fd(), &set);
       if (s.socket.fd() > top) top = s.socket.fd();
     }
@@ -151,10 +216,18 @@ public:
       typename Clock::Guard guard;
       const Moment moment{seconds, Clock::uptime(), false};
       s.socket.allow(s.session.opened() ? serveMillis : startMillis);
-      const bool ok = s.session.opened() ? box_.serve(s.session, s.socket, local_, buffers_, moment)
-                                         : box_.greet(s.session, s.socket, secret, pub, mac, moment);
+      const bool greeting = !s.session.opened();
+      const bool ok = greeting ? box_.greet(s.session, s.socket, secret, pub, mac, moment)
+                               : box_.serve(s.session, s.socket, local_, buffers_, moment);
       s.used = Clock::uptime();
       if (!ok) s.close();
+      // A phone back on a new connection, as after a network change, takes
+      // over from its old one, which would otherwise hold a place for 90 s.
+      if (ok && greeting)
+        for (Slot& o : slots_)
+          if (&o != &s && o.session.opened() && sameBytes(o.session.phone(), s.session.phone(), 32)) o.close();
+      // The turn may have changed the list, so every place is read again.
+      for (Slot& o : slots_) o.peer = o.socket.fd() >= 0 ? peerOf(o) : Peer::Other;
     }
     if (FD_ISSET(listener_, &set)) accept_();
   }

@@ -459,6 +459,8 @@ public:
     Up up(session, socket, b, bytes);
 
     // Reaching here with an invitation proves the phone holds its secret.
+    // Joining needs the home network, as every home-only command does.
+    if (session.invited() && now.away) return up.only(403);
     if (session.invited()) {
       if (!invite_.secret(now.uptime) || session.invitation() != invite_.serial()) return false;
       const Change joined = roster_.add(session.phone(), invite_.name(), invite_.nameSize(), invite_.owner(), now.seconds);

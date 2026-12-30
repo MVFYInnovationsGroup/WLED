@@ -117,6 +117,23 @@ struct BoxClock {
   static bool stopping() { return updating.load() && !boxUpdating.load(); }
 };
 
+// Whether a connection to the encrypted port came in on WLED's setup AP: by
+// the address it reached, as BoxGuard tells the AP's web requests, or by the
+// phone's own address being on the AP's network (viaSetupAp). An address it
+// cannot read counts as the AP's.
+struct BoxAddress {
+  static bool isSetupAp(int fd) {
+    sockaddr_in local{}, peer{};
+    socklen_t localSize = sizeof(local), peerSize = sizeof(peer);
+    const bool known = getsockname(fd, reinterpret_cast<sockaddr*>(&local), &localSize) == 0 &&
+                       getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &peerSize) == 0 &&
+                       local.sin_family == AF_INET && peer.sin_family == AF_INET;
+    // Both in network order, as sin_addr is (IPAddress.h:83).
+    const uint32_t ap = WiFi.softAPIP(), mask = WiFi.softAPSubnetMask();
+    return viaSetupAp({known, local.sin_addr.s_addr, peer.sin_addr.s_addr, ap, mask});
+  }
+};
+
 // The same steps WLED takes around an update (ota_update.cpp:194-265).
 // Update.end() checks the image and only then makes it the next to start. If
 // it cannot start, the bootloader goes back to the firmware running now.
@@ -250,7 +267,7 @@ void secureRun(void*) {
     while (found == Load::Empty && !WLED_CONNECTED && !apActive) vTaskDelay(pdMS_TO_TICKS(200));
     if (found != Load::Empty || !MbedCrypto::random(secret, 32) || !BoxStore::write("key", secret, 32)) fail();
   }
-  using Server = SecureServer<BoxClock, LocalServer, MbedCrypto, BoxStore, BoxPolicy, BoxFlash>;
+  using Server = SecureServer<BoxClock, BoxAddress, LocalServer, MbedCrypto, BoxStore, BoxPolicy, BoxFlash>;
   static BoxPolicy policy;
   static Roster<BoxStore> roster(store);
   static BoxFlash flash;

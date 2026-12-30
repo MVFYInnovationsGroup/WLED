@@ -4,6 +4,7 @@
 // The box's encrypted port: who gets in, what they may do, and that nothing
 // is accepted from anyone else.
 #include <algorithm>
+#include <cerrno>
 #include <cstdlib>
 #include <functional>
 #include <iostream>
@@ -11,6 +12,7 @@
 #include <vector>
 #include "openssl_crypto.h"
 #include "RemoteBox.h"
+#include "SecureServer.h"
 #include "UpdatePause.h"
 
 #ifdef MCO_TEST_MBEDTLS
@@ -511,6 +513,257 @@ static void armAndRecoveryTests() {
   CHECK(occurrences(n.body, "pending") == 0 && n.ask("MCO", "apps", std::string(1, 1)) == 200);
 }
 
+// An invited phone joins at home only, as every other home-only command.
+static void invited_away_refused() {
+  Rig rig;
+  Pair owner, guest;
+  CHECK(rig.roster.begin(true, 0) && rig.roster.arm(owner.pub, 1000) == Change::Done && rig.roster.begin(true, 0) &&
+        rig.roster.claim(owner.pub, "Owner", 5, 1, 1000) == Change::Done);
+  uint8_t code[32];
+  CHECK(C::random(code, 32));
+  Link o(rig, owner);
+  CHECK(o.ask("MCO", "invite", std::string(1, 0) + std::string((const char*)code, 32) + "Guest") == 200);
+  rig.now.away = true;
+  {
+    Link away(rig, guest, code);
+    CHECK(away.alive && away.phone.status == uint8_t(Access::Invited));
+    CHECK(away.ask("MCO", "phones") == 403 && away.ask("GET", "/json/state") == 403);
+    CHECK(away.ask("POST", "/json/state", "{\"on\":true}") == 403 && away.ask("MCO", "leave") == 403);
+    CHECK(rig.roster.count() == 1 && !rig.roster.find(guest.pub) && rig.wled.asked.empty());
+  }
+  rig.now.away = false;
+  // The invitation is still open for the home network.
+  Link home(rig, guest, code);
+  CHECK(home.ask("MCO", "phones") == 200 && rig.roster.count() == 2 && rig.roster.find(guest.pub));
+}
+
+// The port itself, on loopback, with a clock and a network the test sets.
+struct TestClock {
+  static inline uint32_t now = 1000;
+  static uint32_t uptime() { return now; }
+  static bool stopping() { return false; }
+  static inline int guards = 0;  // how often the port took the box
+  struct Guard { Guard() { ++guards; } };
+};
+struct TestAddress {
+  static inline bool setupAp = false;
+  static bool isSetupAp(int) { return setupAp; }
+};
+struct PortRig {
+  Flash flash;
+  Policy policy;
+  Roster<Flash> roster{flash};
+  Slot slot;
+  uint8_t keys[2][65] = {};
+  SecureBox<BoxWire, Wled, C, Flash, Policy, Slot> box{roster, policy, slot, UpdateRules{"esp32dev_8M", 5, keys, 100000, homeServer.hash}};
+  Pair id, owner;
+  Wled wled;
+  SecureBuffers* b = new SecureBuffers;
+  SecureServer<TestClock, TestAddress, Wled, C, Flash, Policy, Slot> server{box, wled, *b};
+  const char* mac = "aabbccdd0011";
+  PortRig() {
+    CHECK(roster.begin(true, 0) && roster.arm(owner.pub, 1000) == Change::Done && roster.begin(true, 0) &&
+          roster.claim(owner.pub, "Owner", 5, 1, 1000) == Change::Done && server.begin(0) && server.port());
+  }
+  ~PortRig() { server.stop(); delete b; }
+  // Up to 200 ms of the box's loop.
+  void step() { server.step(id.secret, id.pub, mac, 1800000000); }
+};
+// A phone's connection to the port.
+struct Dial {
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  Phone_ phone;
+  Dial(PortRig& rig, const Pair& who) : phone(who) {
+    sockaddr_in at{};
+    at.sin_family = AF_INET;
+    at.sin_port = htons(rig.server.port());
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    timeval wait{2, 0};
+    CHECK(fd >= 0 && connect(fd, reinterpret_cast<sockaddr*>(&at), sizeof(at)) == 0 &&
+          setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait)) == 0);
+    const std::string hello = phone.hello(rig.id.pub, rig.mac);
+    CHECK(::send(fd, hello.data(), hello.size(), 0) == ssize_t(hello.size()));
+  }
+  ~Dial() { ::close(fd); }
+  // The box's half of the handshake.
+  bool greeted() {
+    std::string reply(3 + 49, 0);
+    for (size_t at = 0; at < reply.size();) {
+      const ssize_t n = recv(fd, &reply[at], reply.size() - at, 0);
+      if (n <= 0) return false;
+      at += size_t(n);
+    }
+    return phone.finish(reply);
+  }
+  // The box closed the connection, waiting up to 2 s.
+  bool closed() {
+    char c;
+    const ssize_t n = recv(fd, &c, 1, 0);
+    return n == 0 || (n < 0 && errno == ECONNRESET);
+  }
+  // Nothing to read, and not closed.
+  bool open() {
+    char c;
+    const ssize_t n = recv(fd, &c, 1, MSG_DONTWAIT);
+    return n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+  }
+};
+
+static void accept_on_setup_ap_is_closed() {
+  PortRig rig;
+  // A box that started without Wi-Fi opens WLED's setup AP. Nothing on it
+  // reaches this port, not even an owner's phone.
+  TestAddress::setupAp = true;
+  {
+    Dial d(rig, rig.owner);
+    rig.step();
+    CHECK(d.closed());
+  }
+  TestAddress::setupAp = false;
+  Dial d(rig, rig.owner);
+  rig.step();
+  rig.step();
+  CHECK(d.greeted() && d.phone.status == uint8_t(Access::Owner) && d.open());
+  // WLED keeps the AP up beside the home network when told to (const.h:293,
+  // wled.cpp:1136), and the box answers on either address to a phone on
+  // either network. A phone on the AP is refused at both of the box's
+  // addresses; one on the home network is not.
+  const uint32_t ap = inet_addr("4.3.2.1"), mask = inet_addr("255.255.255.0"); // wled.cpp:754
+  const uint32_t home = inet_addr("192.168.1.40"), onAp = inet_addr("4.3.2.7"), atHome = inet_addr("192.168.1.9");
+  CHECK(viaSetupAp({true, ap, onAp, ap, mask}));
+  CHECK(viaSetupAp({true, home, onAp, ap, mask}));
+  CHECK(viaSetupAp({true, ap, atHome, ap, mask}));
+  CHECK(!viaSetupAp({true, home, atHome, ap, mask}));
+  // No AP running: nobody is on it.
+  CHECK(!viaSetupAp({true, home, atHome, 0, 0}) && !viaSetupAp({true, home, onAp, 0, 0}));
+  // Addresses it could not read close the connection.
+  CHECK(viaSetupAp({false, home, atHome, ap, mask}) && viaSetupAp({false, home, atHome, 0, 0}));
+}
+
+static void same_phone_replaces_its_older_session() {
+  PortRig rig;
+  Pair wife, son, guest;
+  for (const Pair* p : {&wife, &son, &guest}) CHECK(rig.roster.add(p->pub, "Phone", 5, false, 2) == Change::Done);
+  Dial first(rig, rig.owner);
+  rig.step();
+  rig.step();
+  CHECK(first.greeted() && first.open());
+  // The owner's phone comes back on a new connection, as after a network
+  // change: the new one takes over, and the old one closes.
+  Dial again(rig, rig.owner);
+  rig.step();
+  rig.step();
+  CHECK(again.greeted() && again.phone.status == uint8_t(Access::Owner) && first.closed());
+  // So the three others still all find a place.
+  Dial b(rig, wife);
+  rig.step();
+  rig.step();
+  Dial c(rig, son);
+  rig.step();
+  rig.step();
+  Dial d(rig, guest);
+  rig.step();
+  rig.step();
+  CHECK(b.greeted() && c.greeted() && d.greeted() && d.phone.status == uint8_t(Access::Member));
+  CHECK(again.open() && b.open() && c.open() && d.open());
+}
+
+static void waiting_takes_no_lock() {
+  // The relay's worker shares the box. The port takes it only to answer a
+  // phone, never to wait or to take a connection.
+  PortRig rig;
+  Pair stranger;
+  Dial d(rig, rig.owner);
+  rig.step();
+  rig.step();
+  CHECK(d.greeted());
+  TestClock::guards = 0;
+  for (int i = 0; i < 3; ++i) rig.step();
+  Dial e(rig, stranger);
+  rig.step();
+  CHECK(TestClock::guards == 0 && d.open());
+  rig.step();
+  CHECK(TestClock::guards == 1 && e.greeted() && e.phone.status == uint8_t(Access::Unknown));
+}
+
+static void four_roster_sessions_refuse_stranger() {
+  const SlotView phones[4] = {{true, Peer::Roster, 0}, {true, Peer::Roster, 89999}, {true, Peer::Roster, 5}, {true, Peer::Roster, 40000}};
+  CHECK(pickSlot(phones) == -1);
+  PortRig rig;
+  Pair wife, son, guest, thief;
+  for (const Pair* p : {&wife, &son, &guest}) CHECK(rig.roster.add(p->pub, "Phone", 5, false, 2) == Change::Done);
+  // The port takes two connections waiting at a time, as on the board.
+  Dial a(rig, rig.owner);
+  rig.step();
+  Dial b(rig, wife);
+  rig.step();
+  Dial c(rig, son);
+  rig.step();
+  Dial d(rig, guest);
+  rig.step();
+  rig.step();
+  CHECK(a.greeted() && b.greeted() && c.greeted() && d.greeted() && d.phone.status == uint8_t(Access::Member));
+  // A stranger now finds no room, and is closed at once. All four stay.
+  Dial e(rig, thief);
+  rig.step();
+  CHECK(e.closed() && a.open() && b.open() && c.open() && d.open());
+}
+
+static void third_stranger_evicts_oldest_stranger() {
+  // Never the roster phone, and never a free slot: strangers hold two at most.
+  const SlotView two[4] = {{true, Peer::Other, 3000}, {true, Peer::Roster, 89000}, {true, Peer::Other, 9000}, {false, Peer::Other, 0}};
+  CHECK(pickSlot(two) == 2);
+  const SlotView one[4] = {{true, Peer::Roster, 1}, {false, Peer::Other, 0}, {true, Peer::Other, 7}, {true, Peer::Roster, 2}};
+  CHECK(pickSlot(one) == 1);
+  const SlotView last[4] = {{true, Peer::Roster, 1}, {true, Peer::Other, 7}, {true, Peer::Roster, 9}, {true, Peer::Roster, 2}};
+  CHECK(pickSlot(last) == 1);
+  const SlotView none[4] = {};
+  CHECK(pickSlot(none) == 0);
+  PortRig rig;
+  Pair first, second, third;
+  Dial owner(rig, rig.owner), a(rig, first);
+  for (int i = 0; i < 3; ++i) rig.step();
+  TestClock::now += 1000;
+  Dial b(rig, second);
+  rig.step();
+  rig.step();
+  CHECK(owner.greeted() && a.greeted() && b.greeted() && a.phone.status == uint8_t(Access::Unknown));
+  TestClock::now += 1000;
+  Dial c(rig, third);
+  rig.step();
+  rig.step();
+  CHECK(a.closed() && c.greeted() && b.open() && owner.open());
+}
+
+static void stranger_idle_16s_closed() {
+  PortRig rig;
+  Pair stranger;
+  Dial d(rig, stranger);
+  rig.step();
+  rig.step();
+  CHECK(d.greeted() && d.phone.status == uint8_t(Access::Unknown));
+  TestClock::now += 14999;
+  rig.step();
+  CHECK(d.open());
+  TestClock::now += 1001;
+  rig.step();
+  CHECK(d.closed());
+}
+
+static void roster_idle_89s_kept() {
+  PortRig rig;
+  Dial d(rig, rig.owner);
+  rig.step();
+  rig.step();
+  CHECK(d.greeted() && d.phone.status == uint8_t(Access::Owner));
+  TestClock::now += 89000;
+  rig.step();
+  CHECK(d.open());
+  TestClock::now += 1000;
+  rig.step();
+  CHECK(d.closed());
+}
+
 // A refused, damaged or interrupted update goes on with the same lights.
 struct Section {
   int start, stop;
@@ -553,6 +806,14 @@ int main() {
   remoteTests();
   invite_at_eleven_promotes_and_confirms();
   armAndRecoveryTests();
+  invited_away_refused();
+  accept_on_setup_ap_is_closed();
+  same_phone_replaces_its_older_session();
+  waiting_takes_no_lock();
+  four_roster_sessions_refuse_stranger();
+  third_stranger_evicts_oldest_stranger();
+  stranger_idle_16s_closed();
+  roster_idle_89s_kept();
   Rig rig;
   Pair primary, wife, guest, thief;
   CHECK(rig.roster.begin(true, 0));

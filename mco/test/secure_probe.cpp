@@ -30,6 +30,10 @@ struct Clock {
   static inline std::mutex turn;
   struct Guard { std::lock_guard<std::mutex> held{turn}; };
 };
+// A host has no WLED setup AP.
+struct Address {
+  static bool isSetupAp(int) { return false; }
+};
 struct Files {
   std::string at;
   Load load(RosterRecord& out) {
@@ -171,7 +175,7 @@ int main(int argc, char** argv) {
       return 100 + int(claimResult(head.status));
     }
     // The home port stays open next to it, as on the board.
-    SecureServer<Clock, Local, OpenSslCrypto, Files, Policy, Flash> atHome(box, local, buffers);
+    SecureServer<Clock, Address, Local, OpenSslCrypto, Files, Policy, Flash> atHome(box, local, buffers);
     if (!atHome.begin(uint16_t(std::atoi(argv[6])))) return 5;
     std::thread([&] { for (;;) atHome.step(secret, pub, argv[3], uint32_t(time(nullptr))); }).detach();
     for (;;) {
@@ -204,7 +208,7 @@ int main(int argc, char** argv) {
       if (!good || !relay.ok()) return 7;
     }
   }
-  SecureServer<Clock, Local, OpenSslCrypto, Files, Policy, Flash> server(box, local, buffers);
+  SecureServer<Clock, Address, Local, OpenSslCrypto, Files, Policy, Flash> server(box, local, buffers);
   if (!server.begin(uint16_t(std::atoi(argv[1])))) return 5;
   printf("box ");
   for (uint8_t b : pub) printf("%02x", b);
