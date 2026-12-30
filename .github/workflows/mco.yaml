@@ -61,3 +61,120 @@ jobs:
           name: probes
           path: ${{ runner.temp }}/probes
           if-no-files-found: error
+
+  # The envs to build: four representative ones on a pull request, every env
+  # that `build.py list` names on a push to mco/** and on a tag. Each comes
+  # with its toolchain, the stock platform for open and pioarduino for the
+  # rest, which is what the firmware job caches.
+  firmware-envs:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.envs.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: envs
+        env:
+          EVENT: ${{ github.event_name }}
+          PULL_REQUEST_ENVS: mco_octa_v4_open mco_octa_v4_secure mco_esp32dev_8M_secure mco_esp32s3dev_8MB_opi_secure
+        run: |
+          set -euo pipefail
+          all="$(python3 -B mco/build.py list)"
+          if [ "$EVENT" = pull_request ]; then
+            for env in $PULL_REQUEST_ENVS; do
+              if ! grep -Fxc -- "$env" <<<"$all" >/dev/null; then
+                echo "::error::$env is not an env of mco/build.py list" >&2
+                exit 1
+              fi
+            done
+            chosen="$(tr ' ' '\n' <<<"$PULL_REQUEST_ENVS")"
+          else
+            chosen="$all"
+          fi
+          echo "matrix=$(jq -Rnc '{include: [inputs | select(length > 0) | {env: ., toolchain: (if endswith("_open") then "default" else "pioarduino" end)}]}' <<<"$chosen")" >> "$GITHUB_OUTPUT"
+
+  firmware:
+    needs: firmware-envs
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.firmware-envs.outputs.matrix) }}
+    env:
+      ENV: ${{ matrix.env }}
+      # No relay is real in CI: the image only has to build and verify.
+      RELAY: https://relay.invalid
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install the web UI's build tools
+        run: npm ci
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install PlatformIO (pinned in requirements.txt)
+        run: pip install -r requirements.txt
+
+      # One cache per toolchain, shared by every env built with it. Only a
+      # push saves it, so a pull request cannot change what later runs use.
+      - name: Restore the toolchain and build cache
+        id: pio-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.platformio/packages
+            ~/.platformio/platforms
+            ~/.buildcache
+          key: pio-${{ runner.os }}-${{ matrix.toolchain }}-${{ hashFiles('platformio.ini', 'mco/platformio_mco.ini', 'requirements.txt') }}
+
+      - name: Build and verify
+        run: |
+          set -euo pipefail
+          args=(--env "$ENV" --out "$RUNNER_TEMP/out")
+          case "$ENV" in
+            *_cloud) args+=(--relay "$RELAY") ;;
+            *_secure)
+              # Throwaway update keys: the helper keeps only the public halves
+              # and deletes the private ones before it returns. Nothing is uploaded.
+              bash mco/ci-throwaway-keys.sh "$RUNNER_TEMP/keys"
+              args+=(--relay "$RELAY" --update-key "$RUNNER_TEMP/keys/main.txt"
+                     --update-key "$RUNNER_TEMP/keys/spare.txt") ;;
+          esac
+          python3 -B mco/build.py build "${args[@]}"
+
+      - name: Verify the build directory
+        run: python3 -B mco/build.py verify --env "$ENV" --build-dir ".pio/build/$ENV"
+
+      - name: Report the headroom
+        run: |
+          set -euo pipefail
+          read -r image slot < <(python3 -B -c 'import json, sys; m = json.load(open(sys.argv[1])); print(m["imageBytes"], m["otaSlotBytes"])' "$RUNNER_TEMP/out/manifest.json")
+          headroom=$((slot - image))
+          if [ ! -s "$GITHUB_STEP_SUMMARY" ]; then
+            echo "| env | image bytes | slot bytes | headroom |" >> "$GITHUB_STEP_SUMMARY"
+            echo "|---|---:|---:|---:|" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "| $ENV | $image | $slot | $headroom |" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$headroom" -lt 32768 ]; then
+            echo "::error::$ENV has $headroom bytes of OTA headroom, under 32768" >&2
+            exit 1
+          elif [ "$headroom" -lt 65536 ]; then
+            echo "::warning::$ENV has $headroom bytes of OTA headroom, under 65536"
+          fi
+
+      - name: Save the toolchain and build cache
+        if: github.event_name == 'push' && steps.pio-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.platformio/packages
+            ~/.platformio/platforms
+            ~/.buildcache
+          key: ${{ steps.pio-cache.outputs.cache-primary-key }}
