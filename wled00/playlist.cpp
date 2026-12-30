@@ -1,4 +1,5 @@
 #include "wled.h"
+#include "mco_frame_clock.h"
 
 /*
  * Handles playlists, timed sequences of presets
@@ -149,9 +150,13 @@ int16_t loadPlaylist(JsonObject playlistObj, byte presetId) {
 }
 
 
+#include "mco_frame_play.h"
+
 void handlePlaylist() {
   static unsigned long presetCycledTime = 0;
   if (currentPlaylist < 0 || playlistEntries == nullptr) return;
+
+  if (mco_frame::play(presetCycledTime)) return;
 
   if ((playlistEntryDur < UINT32_MAX && millis() - presetCycledTime > playlistEntryDur) || doAdvancePlaylist) {
     presetCycledTime = millis();

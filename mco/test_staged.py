@@ -42,7 +42,12 @@ def marker(path):
 # How each staged test is built: the include flag for the staged directory
 # and the wled00/ files copied into it. "timer_layout.h" is cut from
 # fcn_declare.h; "wled.h" is the mock.
-STAGED = {}
+STAGED = {
+    # The real playlist.cpp with its playback hook, against virtual flash and
+    # time. As a system header, so only the test's own warnings fail it.
+    "staged_test.cpp": ("-isystem", ["playlist.cpp", "mco_frame_plan.h", "mco_frame_clock.h",
+                                     "mco_frame_play.h", "wled.h"]),
+}
 
 
 def stage(directory, files):
@@ -87,6 +92,14 @@ class FramePatches(unittest.TestCase):
         # Only a real NTP response stamps the clock, never a DNS retry.
         self.assertContains("ntp.cpp",
                             "  toki.setTime(departed, TOKI_TS_NTP);\n  mco_frame::recordResponse();\n")
+
+    def test_frame_hooks(self):
+        for filename, hook in (("cfg.cpp", "mco_frame::configure(doc)"),
+                               ("json.cpp", "mco_frame::writeInfo(root)"),
+                               ("wled_server.cpp", "mco_frame::requestRefresh(root)"),
+                               ("wled_server.cpp", "mco_frame::requestHold(root)"),
+                               ("playlist.cpp", "mco_frame::play(presetCycledTime)")):
+            self.assertEqual(read(filename).count(hook), 1, f"{filename}: {hook}")
 
     def test_staged_programs(self):
         marked = sorted(path.name for path in TESTS.glob("*_test.cpp")

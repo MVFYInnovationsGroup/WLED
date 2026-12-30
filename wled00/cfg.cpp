@@ -1,4 +1,5 @@
 #include "wled.h"
+#include "mco_frame_clock.h"
 #include "wled_ethernet.h"
 #include "bus_wrapper.h"
 
@@ -808,6 +809,7 @@ bool deserializeConfig(JsonObject doc, bool fromFS) {
   #endif
 
   DEBUG_PRINTLN(F("Starting usermod config."));
+  mco_frame::configure(doc);
   JsonObject usermods_settings = doc["um"];
   if (!usermods_settings.isNull()) {
     needsSave = !UsermodManager::readFromConfig(usermods_settings);
@@ -1339,6 +1341,7 @@ void serializeConfig(JsonObject root) {
   setConfigValue(dmx, F("e131proxy"), e131ProxyUniverse);
   #endif
 
+  root[F("mcoFrame")] = mco_frame::configuration();
   JsonObject usermods_settings = root.createNestedObject("um");
   UsermodManager::addToConfig(usermods_settings);
 }

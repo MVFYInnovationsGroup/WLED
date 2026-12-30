@@ -1,4 +1,5 @@
 #include "wled.h"
+#include "mco_frame_clock.h"
 
 #ifndef WLED_DISABLE_OTA
   #include "ota_update.h"  
@@ -433,6 +434,14 @@ void initServer()
     if (error || root.isNull()) {
       releaseJSONBufferLock();
       serveJsonError(request, 400, ERR_JSON);
+      return;
+    }
+    if (root.containsKey("mcoRefresh") || root.containsKey("mcoHold")) {
+      const bool accepted = request->url() == "/json" && (correctPIN || !strlen(settingsPIN)) &&
+          (root.containsKey("mcoHold") ? mco_frame::requestHold(root) : mco_frame::requestRefresh(root));
+      releaseJSONBufferLock();
+      if (accepted) request->send(202, CONTENT_TYPE_JSON, F("{}"));
+      else serveJsonError(request, 409, ERR_DENIED);
       return;
     }
     if (root.containsKey("pin")) checkSettingsPIN(root["pin"].as<const char*>());

@@ -1,4 +1,5 @@
 #include "wled.h"
+#include "mco_frame_clock.h"
 
 #define JSON_PATH_STATE      1
 #define JSON_PATH_INFO       2
@@ -893,6 +894,7 @@ void serializeInfo(JsonObject root)
   getTimeString(time);
   root[F("time")] = time;
 
+  mco_frame::writeInfo(root);
   UsermodManager::addToJsonInfo(root);
 
   uint16_t os = 0;
