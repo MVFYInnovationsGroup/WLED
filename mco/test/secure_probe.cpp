@@ -148,7 +148,7 @@ int main(int argc, char** argv) {
   std::ifstream trusted(folder + "/keys", std::ios::binary);
   trusted.read(reinterpret_cast<char*>(keys), sizeof(keys));
   SecureBox<BoxWire, Local, OpenSslCrypto, Files, Policy, Flash> box(roster, policy, flash,
-      UpdateRules{"esp32dev_8M", 2, keys, 2097152, home});
+      UpdateRules{"esp32dev_8M", 2, keys, 2097152, home}, false);
   if (relayed) {
     if (argc != 7) return 2;
     Relay relay{argv[3], argv[5]};

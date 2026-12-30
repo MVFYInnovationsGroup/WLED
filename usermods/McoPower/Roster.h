@@ -49,8 +49,9 @@ static_assert(sizeof(RosterRecord) == 1104 && offsetof(RosterRecord, armed) == 1
               offsetof(RosterRecord, isArmed) == 1096 && offsetof(RosterRecord, sum) == 1100, "stored in flash as is");
 
 // Busy: another phone is setting up this box (409). Later: too soon, or too
-// many writes since the box started (429).
-enum class Change : uint8_t { Done, Denied, Full, LastOwner, Unknown, Invalid, NotSaved, Busy, Later };
+// many writes since the box started (429). UpdateNeeded: the image runs below
+// the box's security floor (426, SecurityFloor.h).
+enum class Change : uint8_t { Done, Denied, Full, LastOwner, Unknown, Invalid, NotSaved, Busy, Later, UpdateNeeded };
 
 // `Store` supplies: Load load(RosterRecord&) and bool save(const RosterRecord&).
 

@@ -13,6 +13,7 @@
 #include "NoiseCrypto.h"
 #include "RemoteBox.h"
 #include "SecureServer.h"
+#include "SecurityFloor.h"
 #include "UpdatePause.h"
 #include "mco_hooks.h"
 
@@ -55,6 +56,8 @@ struct BoxStore {
   }
   Load load(PowerRecord& out) { Load r; read("power", &out, sizeof(out), r); return r; }
   bool save(const PowerRecord& r) { return write("power", &r, sizeof(r)); }
+  Load load(FloorRecord& out) { Load r; read("floor", &out, sizeof(out), r); return r; }
+  bool save(const FloorRecord& r) { return write("floor", &r, sizeof(r)); }
 };
 
 struct BoxPolicy {
@@ -275,8 +278,13 @@ void secureRun(void*) {
   static uint8_t serverHash[32];
   const Part place[] = {{reinterpret_cast<const uint8_t*>(boxServer) + 10, sizeof(boxServer) - 11}};
   const bool named = MbedCrypto::hash(serverHash, place, 1);
+  // Read once per boot. WLED may have started the previous image after the
+  // new one kept crashing (util.cpp:1065, :1134), and the swap stays: below
+  // a floor a healthy image raised, this one takes only an update.
+  static SecurityFloor<BoxStore> securityFloor(store, MCO_SECURITY);
   static Box box(roster, policy, flash,
-                 UpdateRules{MCO_BOARD, MCO_SECURITY, updateKeys, slot ? slot->size : 0, serverHash});
+                 UpdateRules{MCO_BOARD, securityFloor.effective(), updateKeys, slot ? slot->size : 0, serverHash},
+                 securityFloor.below());
   static LocalServer local;
   auto* buffers = new (std::nothrow) SecureBuffers;
   auto* server = buffers ? new (std::nothrow) Server(box, local, *buffers) : nullptr;
@@ -306,7 +314,13 @@ void secureRun(void*) {
       power.lasted(); // this power-on was not short
       lasted = true;
     }
-    { BoxClock::Guard guard; box.tick(millis()); }
+    unsigned sessions;
+    {
+      BoxClock::Guard guard;
+      box.tick(millis());
+      sessions = box.sessionsDone();
+    }
+    securityFloor.healthy(millis(), sessions); // outside the turn: it may write NVS
     if (boxInstalled.load()) {
       vTaskDelay(pdMS_TO_TICKS(700)); // let the phone hear the answer
       doReboot = true;

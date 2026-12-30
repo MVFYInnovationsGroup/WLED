@@ -56,7 +56,7 @@ template <class Socket, class Crypto>
 class SecureSession {
   Cipher<Crypto> receive_, send_;
   uint8_t phone_[32] = {};
-  bool invited_ = false, open_ = false;
+  bool invited_ = false, open_ = false, answered_ = false;
   uint32_t serial_ = 0;
 
   static bool whole(Socket& s, uint8_t* to, size_t size) {
@@ -74,13 +74,16 @@ public:
     receive_.clear();
     send_.clear();
     wipe(phone_, 32);
-    open_ = invited_ = false;
+    open_ = invited_ = answered_ = false;
   }
   bool opened() const { return open_; }
   const uint8_t* phone() const { return phone_; }
   bool invited() const { return invited_; }
   uint32_t invitation() const { return serial_; }
   void accepted() { invited_ = false; }
+  // The box has answered a request in this session (SecureBox::serve).
+  bool answered() const { return answered_; }
+  void markAnswered() { answered_ = true; }
 
   // Silent on any failure: a stranger learns nothing about the box.
   template <class Lookup>
@@ -157,6 +160,8 @@ class SecureBox {
   Policy& policy_;
   SignedUpdate<Crypto, Flash> update_;
   Invitation invite_;
+  const bool updateNeeded_;
+  unsigned sessionsDone_ = 0;
 
   static bool pathValid(const char* path) {
     // WLED decodes %xx before matching, so an escape could hide a path.
@@ -233,6 +238,7 @@ class SecureBox {
       case Change::Later: return 429;    // from arm: once per phone per 30 s, and armBudget writes per start
       case Change::Invalid: return 400;
       case Change::Full: return 507;
+      case Change::UpdateNeeded: return 426; // "This box needs an update."
       default: return 500;
     }
   }
@@ -304,8 +310,17 @@ class SecureBox {
     return up.only(ok && update_.finish() ? 200 : 500);
   }
 
+  // What an image below its security floor still does (SecurityFloor): find
+  // and install an update, and show or leave the list. Firmware is not a
+  // command, so it goes on as well (install).
+  static bool belowFloorKeeps(const char* name) {
+    return !strcmp(name, "release-check") || !strcmp(name, "phones") || !strcmp(name, "leave");
+  }
+
   // Commands for the box itself. Nothing here reaches WLED.
   bool command(Up& up, const char* name, const uint8_t* phone, Access access, const Moment& now) {
+    // Before anything else, arm and claim included, so nothing is changed.
+    if (updateNeeded_ && !belowFloorKeeps(name)) return up.only(statusOf(Change::UpdateNeeded));
     uint8_t body[releaseHeader];
     if (up.length > sizeof(body)) return up.only(400);
     size_t size = 0;
@@ -414,8 +429,13 @@ class SecureBox {
 public:
   static constexpr size_t maxBody = 262144;
   static constexpr uint32_t updateMillis = 240000;
-  SecureBox(Roster<Store>& roster, Policy& policy, Flash& flash, const UpdateRules& rules)
-      : roster_(roster), policy_(policy), update_(flash, rules) {}
+  // `rules.security` is the floor's effective(), and `updateNeeded` its
+  // below() (SecurityFloor): an image below the floor answers 426 to every
+  // command but release-check, phones and leave, and still installs.
+  SecureBox(Roster<Store>& roster, Policy& policy, Flash& flash, const UpdateRules& rules, bool updateNeeded)
+      : roster_(roster), policy_(policy), update_(flash, rules), updateNeeded_(updateNeeded) {}
+  // Completed sessions since the start, for SecurityFloor::healthy.
+  unsigned sessionsDone() const { return sessionsDone_; }
 
   // A recovery's new owner is a member until its handover ends.
   Access access(const uint8_t* phone) const {
@@ -437,6 +457,19 @@ public:
 
   // One request. False ends the connection.
   bool serve(Session& session, Socket& socket, Local& local, SecureBuffers& b, const Moment& now) {
+    if (!request(session, socket, local, b, now)) return false;
+    // A handshake and a request answered: a completed session, as the
+    // floor's health signal counts them. The home port and the relay both
+    // come through here.
+    if (!session.answered()) {
+      session.markAnswered();
+      if (sessionsDone_ != ~0u) ++sessionsDone_;
+    }
+    return true;
+  }
+
+private:
+  bool request(Session& session, Socket& socket, Local& local, SecureBuffers& b, const Moment& now) {
     size_t size;
     bool last;
     if (!session.take(socket, b.in, size, last) || !size || size > 250) return false;

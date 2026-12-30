@@ -25,7 +25,7 @@ enum class Release : uint8_t { Good, Damaged, NotOurs, OtherBoard, Older, TooLar
 
 struct UpdateRules {
   const char* board;
-  uint32_t security;           // of the running firmware
+  uint32_t security;           // the lowest a release may carry: SecurityFloor::effective()
   const uint8_t (*keys)[65];   // main, then spare: uncompressed P-256 points
   size_t space;                // of the slot it would go into
   const uint8_t* server;       // SHA-256 of "host:port"
