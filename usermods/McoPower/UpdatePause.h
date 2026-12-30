@@ -6,7 +6,7 @@
 
 namespace mco_power {
 
-// WLED's own update page calls resetSegments() here (ota_update.cpp:244),
+// WLED's own update page calls resetSegments() here (ota_update.cpp:243),
 // because it restarts either way. Ours can be interrupted and then goes on,
 // so the sections, their looks and held pictures have to survive. The memory
 // is in the effects' work buffers: free those and let each effect start over

@@ -748,7 +748,7 @@ public:
   }
 
 #ifdef MCO_SECURE
-  // Straight after WLED opened its network services (wled.cpp:1101).
+  // Straight after WLED opened its network services (wled.cpp:1103).
   void connected() override { closeOtherWays(); }
 #endif
 

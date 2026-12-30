@@ -385,10 +385,10 @@ static void accept_on_setup_ap_is_closed() {
   rig.step();
   CHECK(d.greeted() && d.phone.status == uint8_t(Access::Owner) && d.open());
   // WLED keeps the AP up beside the home network when told to (const.h:293,
-  // wled.cpp:1136), and the box answers on either address to a phone on
+  // wled.cpp:1107), and the box answers on either address to a phone on
   // either network. A phone on the AP is refused at both of the box's
   // addresses; one on the home network is not.
-  const uint32_t ap = inet_addr("4.3.2.1"), mask = inet_addr("255.255.255.0"); // wled.cpp:754
+  const uint32_t ap = inet_addr("4.3.2.1"), mask = inet_addr("255.255.255.0"); // wled.cpp:729
   const uint32_t home = inet_addr("192.168.1.40"), onAp = inet_addr("4.3.2.7"), atHome = inet_addr("192.168.1.9");
   CHECK(viaSetupAp({true, ap, onAp, ap, mask}));
   CHECK(viaSetupAp({true, home, onAp, ap, mask}));
