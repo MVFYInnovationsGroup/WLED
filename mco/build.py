@@ -23,11 +23,10 @@ from pathlib import Path
 import re
 import secrets
 import shutil
-import signal
 import ssl
 import struct
 import subprocess
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import NamedTemporaryFile
 from typing import Optional
 from urllib.parse import urlsplit
 
@@ -163,22 +162,6 @@ def canonical_origin(origin):
     return "https://" + host + ("" if port == 443 else f":{port}")
 
 
-def private_settings(path):
-    if ROOT in path.resolve().parents or path.stat().st_mode & 0o077:
-        raise ValueError("Use a private device file outside the repository (mode 600).")
-    fields = json.loads(path.read_text())
-    if (not isinstance(fields, dict)
-            or not all(isinstance(fields.get(k), str) for k in ("mac", "origin", "token"))):
-        raise ValueError("Invalid device kit.")
-    host, port = relay_address(fields["origin"])
-    if (not re.fullmatch(r"[a-f0-9]{12}", fields["mac"])
-            or fields["mac"] in ("000000000000", "ffffffffffff")
-            or not re.fullmatch(r"[a-zA-Z0-9_-]{43}", fields["token"])):
-        raise ValueError("Invalid device kit.")
-    return dict(HOST=host, PORT=port, MAC=fields["mac"],
-                DEVICE_TOKEN=fields["token"])
-
-
 @dataclass(frozen=True)
 class Update:
     hardware_id: str
@@ -191,9 +174,10 @@ class Update:
     prior_digest: Optional[str] = None
 
 
-def for_update(board, info, device):
-    """Bind an installer build to the saved controller and its prior build."""
-    check_controller(board, info, device.get("MAC") if device else None)
+def for_update(board, info, settings):
+    """Bind an installer build to the saved controller and its prior build.
+    settings are the shared image's relay (shared_settings), or None for open."""
+    check_controller(board, info)
     # wled_metadata.cpp:56-70,148-180 and json.cpp:707-713,881-889,926-933.
     # Apply the documented minimum even though the pinned descriptor is v1.
     version = info.get("ver")
@@ -217,32 +201,30 @@ def for_update(board, info, device):
         raise ValueError("Unknown or incomplete installed extension status.")
     if "mcoLock" in info:
         raise ValueError("This box is locked. It takes only secure releases signed offline, never an ordinary update.")
-    # Shared builds report mcoCloud and keep their credential in protected
-    # storage. Per-board builds have it in the image. Neither reads the other's.
-    shared = bool(device) and "DEVICE_TOKEN" not in device
+    # A cloud image reports mcoCloud and keeps the credential its board made
+    # in protected storage. An image without mcoCloud had its own kit compiled
+    # in, which no image carries any more: a shared one would lose it.
     cloud = info.get("mcoCloud")
-    if shared and "mcoPower" in info and not isinstance(cloud, dict):
+    if settings and "mcoPower" in info and not isinstance(cloud, dict):
         raise ValueError("This controller is registered with its own kit. A shared image would lose that "
-                         "registration and its phones. Update it with --device, or start over with factory.bin over USB.")
-    if shared and isinstance(cloud, dict) and cloud.get("on") is not False:
-        if (cloud.get("host"), cloud.get("port")) != (device["HOST"], device["PORT"]):
+                         "registration and its phones. Start over with factory.bin over USB.")
+    if settings and isinstance(cloud, dict) and cloud.get("on") is not False:
+        if (cloud.get("host"), cloud.get("port")) != (settings["HOST"], settings["PORT"]):
             raise ValueError("This controller is registered with another server. This image would lose that registration "
                              "and its phones. Build with --relay for the server it uses.")
-    if device and not shared and isinstance(cloud, dict) and cloud.get("on") is not False:
-        raise ValueError("This controller is registered through a shared image. Update it with --relay.")
-    if not device and ("mcoPower" in info or info["release"].startswith("MCO_Frame_Cloud_")):
-        raise ValueError("Updating a cloud build needs the cloud flavour, with --relay for its server or its device kit.")
+    if not settings and ("mcoPower" in info or info["release"].startswith("MCO_Frame_Cloud_")):
+        raise ValueError("Updating a cloud build needs the cloud flavour, with --relay for its server.")
     origin = None
-    if device:
-        origin = "https://" + device["HOST"]
-        if device["PORT"] != 443:
-            origin += f":{device['PORT']}"
+    if settings:
+        origin = "https://" + settings["HOST"]
+        if settings["PORT"] != 443:
+            origin += f":{settings['PORT']}"
     return Update(info["mac"], info["release"], version, marker,
                   secrets.token_hex(16), info.get("psrSz", 0), origin)
 
 
-def with_rollback(update, board, folder, device):
-    """Require the installer's original device-bound, known-good export.
+def with_rollback(update, board, folder, settings):
+    """Require the installer's original board-bound, known-good export.
 
     The ESP partition API verifies and returns the *appended* image digest,
     distinct from the manifest's hash of the complete file including trailer.
@@ -260,14 +242,13 @@ def with_rollback(update, board, folder, device):
             or any(manifest.get(key) != value for key, value in expected.items())
             or manifest.get("installedLayoutCompared") is not True
             or manifest.get("controllerInfoCompared") is not True
-            or manifest.get("directPower") is not bool(device)
-            or (device and device.get("DEVICE_TOKEN", "").encode() not in image)
+            or manifest.get("directPower") is not bool(settings)
             or not 768 <= len(image) <= 0x300000
             or image[0] != 0xe9 or image[23] != 1
             or update.from_build.encode() + b"\0" not in image
             or b"mcoBuild\0" not in image
             or hashlib.sha256(image[:-32]).digest() != image[-32:]):
-        raise ValueError("The previous image must match the installed update and its original kit.")
+        raise ValueError("The previous image must match the installed update and its original build.")
     return replace(update, prior_digest=image[-32:].hex())
 
 
@@ -325,7 +306,7 @@ def update_version(package):
         package.write_bytes(original)
 
 
-def check_controller(board, info, expected_mac):
+def check_controller(board, info):
     # Optional, entirely offline /json/info preflight. json.cpp:707-713,
     # 853-860,881-889,926-933 and const.h:38-39 at 54ad04bd.
     profile = PROFILES[board]
@@ -337,8 +318,7 @@ def check_controller(board, info, expected_mac):
     mac = info.get("mac")
     if (info.get("brand") != "WLED" or not isinstance(mac, str)
             or not re.fullmatch(r"[a-f0-9]{12}", mac)
-            or mac in ("000000000000", "ffffffffffff")
-            or (expected_mac is not None and mac != expected_mac)):
+            or mac in ("000000000000", "ffffffffffff")):
         raise ValueError("Controller identity does not match the expected WLED device.")
     s3 = board.startswith("esp32s3")
     supported_arch = ("esp32-s3", "esp32s3") if s3 else ("esp32",)
@@ -369,19 +349,20 @@ def update_keys(paths):
 
 def write_private_header(dest, settings, ca, secure):
     """Write McoPrivate.h, McoPower's build inputs, and return the bytes the
-    image must then contain: the relay host of a shared image, else the token."""
+    image must then contain: the relay host. It names a server, its CA roots
+    and, for secure, the lock's public values. Never a credential: each board
+    makes its own (Identity.h)."""
+    if sorted(settings) != ["HOST", "PORT"]:
+        raise ValueError("McoPrivate.h takes the relay host and port only. No image holds a credential.")
     values = dict(settings)
     pem = ca.read_text().strip()
     certificate = r"-----BEGIN CERTIFICATE-----[a-zA-Z0-9+/=\n\r]+-----END CERTIFICATE-----"
-    shared = "DEVICE_TOKEN" not in values
-    # A shared image must outlive one root. A private kit names exactly one.
-    if not re.fullmatch(rf"{certificate}(?:\s+{certificate}){{0,{2 if shared else 0}}}", pem):
-        raise ValueError("One CA certificate is required.")
+    # One image must outlive one root, so it may carry up to three.
+    if not re.fullmatch(rf"{certificate}(?:\s+{certificate}){{0,2}}", pem):
+        raise ValueError("One to three CA certificates are required.")
     ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=pem)
     values["CA_PEM"] = pem + "\n"
     lines = ["#pragma once"]
-    if shared:
-        lines.append("#define MCO_SHARED 1")
     if secure:
         lines.append("#define MCO_SECURE 1")
         lines.append(f"#define MCO_BOARD {json.dumps(secure['board'])}")
@@ -400,13 +381,19 @@ def write_private_header(dest, settings, ca, secure):
             os.unlink(out.name)
             raise
     os.replace(out.name, dest)
-    return values["HOST" if shared else "DEVICE_TOKEN"].encode()
+    return values["HOST"].encode()
 
 
-def verify_image(board, image, partitions, secret, installed=None, update=None,
-                 *, stall_recovery=False, shared=False, secure=None):
+def verify_image(board, image, partitions, host, installed=None, update=None,
+                 *, stall_recovery=False, secure=None):
+    """Check a built image and return its manifest. host is the relay host a
+    cloud or secure image must name, or None for open."""
+    # The project's decision record: per-board token images are dropped, and
+    # a credential never sits in a firmware image.
+    if b"DEVICE_TOKEN" in image:
+        raise ValueError("The image names a device token. A credential never sits in a firmware image.")
     profile = PROFILES[board]
-    power = secret is not None
+    power = host is not None
     prior = update.prior_digest if update else None
     if ((b"mcoRollback\0" in image) != bool(prior) or
             (prior and (len(image) < 768 or image[23] != 1 or
@@ -441,8 +428,8 @@ def verify_image(board, image, partitions, secret, installed=None, update=None,
     if (descriptor < 0 or image[descriptor + 56:descriptor + 104] != release.encode().ljust(48, b"\0")
             or b"mcoFrame" not in image or b"mcoUtc" not in image
             or (b"mcoPower" in image) != power or (b"/v1/device/" in image) != power
-            or (power and secret not in image)
-            or (b"mcoCloud" in image) != (shared and not secure)
+            or (power and host not in image)
+            or (b"mcoCloud" in image) != (power and not secure)
             or (b"mcoBox" in image) != bool(secure)
             # A locked box takes only encrypted sessions from the relay.
             or (b"X-MCO-Sealed" in image) != bool(secure)
@@ -473,7 +460,7 @@ def verify_image(board, image, partitions, secret, installed=None, update=None,
     manifest = {
         "board": profile.box_board, "release": release, "wledCommit": PIN, "wledVersion": version,
         "chip": "ESP32-S3" if s3 else "ESP32", "flashMB": profile.flash_mb,
-        "profileFlashMode": "qio" if s3 else "dio", "directPower": power, "shared": shared,
+        "profileFlashMode": "qio" if s3 else "dio", "directPower": power, "shared": power,
         "stallRecovery": stall_recovery,
         "exactDates": b"mcoDates" in image and b"mcoOnce" in image,
         "frameControls": b"mcoHold" in image and b"mcoRefresh" in image,
@@ -534,14 +521,13 @@ def source_of(root):
 
 
 def build_inputs(env, settings, ca, secure, update, *, stall_recovery=False):
-    """The public McoPrivate.h values and build switches, for the manifest and
-    for `verify`. A device kit's token is a credential and is never an input."""
+    """The McoPrivate.h values and build switches, for the manifest and for
+    `verify`. All of them are public."""
     board, flavour = parse_env(env)
     ca_file = None
     if ca is not None:
-        name = ca.resolve()
-        name = name.relative_to(ROOT).as_posix() if ROOT in name.parents else name.name
-        ca_file = {"file": name, "sha256": hashlib.sha256(ca.read_bytes()).hexdigest()}
+        ca_file = {"file": ca.resolve().relative_to(ROOT).as_posix(),
+                   "sha256": hashlib.sha256(ca.read_bytes()).hexdigest()}
     return {
         "env": env, "board": PROFILES[board].box_board, "flavour": flavour,
         "relay": {"host": settings["HOST"], "port": settings["PORT"]} if settings else None,
@@ -550,7 +536,6 @@ def build_inputs(env, settings, ca, secure, update, *, stall_recovery=False):
         "updateKeys": list(secure["keys"]) if secure else None,
         "stallRecovery": stall_recovery,
         "rollback": bool(update and update.prior_digest),
-        "deviceKit": bool(settings) and "DEVICE_TOKEN" in settings,
         "update": {_camel(k): v for k, v in asdict(update).items()} if update else None,
     }
 
@@ -560,20 +545,19 @@ def _camel(name):
     return head + "".join(word.title() for word in rest)
 
 
-def checked(board, image, partitions, secret, installed, update, inputs):
+def checked(board, image, partitions, host, installed, update, inputs):
     """verify_image with the settings a build recorded, plus the frame features
     every MCO image carries."""
     relay = inputs["relay"]
-    shared = bool(relay) and not inputs["deviceKit"]
     secure = None
     if inputs["flavour"] == "secure":
         secure = dict(board=PROFILES[board].box_board, security=inputs["security"], keys=inputs["updateKeys"],
                       server=f"{relay['host']}:{relay['port']}")
-    manifest = verify_image(board, image, partitions, secret, installed, update,
-                            stall_recovery=inputs["stallRecovery"], shared=shared, secure=secure)
+    manifest = verify_image(board, image, partitions, host, installed, update,
+                            stall_recovery=inputs["stallRecovery"], secure=secure)
     if not manifest["exactDates"] or not manifest["frameControls"]:
         raise ValueError("Built image lacks one-time dates or shared frame controls.")
-    if shared:
+    if relay:
         manifest["origin"] = canonical_origin(f"https://{relay['host']}:{relay['port']}")
     manifest["inputs"] = inputs
     return manifest
@@ -602,14 +586,12 @@ def verify_build_dir(env, folder, installed=None):
         inputs = build_inputs(env, None, None, None, None)
     else:
         raise ValueError(f"{folder} has no {INPUTS}. Build {env} with build.py build.")
-    if inputs["deviceKit"]:
-        raise ValueError("A per-board build is verified only while build.py build makes it.")
     update = (Update(**{field.name: inputs["update"][_camel(field.name)] for field in dataclass_fields(Update)})
               if inputs["update"] else None)
-    secret = inputs["relay"]["host"].encode() if inputs["relay"] else None
+    host = inputs["relay"]["host"].encode() if inputs["relay"] else None
     image = (folder / "firmware.bin").read_bytes()
     partitions = (folder / "partitions.bin").read_bytes()
-    return checked(board, image, partitions, secret, installed, update, inputs)
+    return checked(board, image, partitions, host, installed, update, inputs)
 
 
 def report(env, manifest, installed):
@@ -645,26 +627,6 @@ def pio_environment(caller, options):
     return env, dropped
 
 
-def snapshot_outputs(folder):
-    """Every file under folder, with its size and modification time."""
-    if not folder.is_dir():
-        return {}
-    return {path: (path.stat().st_size, path.stat().st_mtime_ns) for path in folder.rglob("*") if path.is_file()}
-
-
-def remove_new_outputs(before, folder):
-    """Delete the files under folder that are new or changed since before."""
-    if not folder.is_dir():
-        return
-    for path, stamp in snapshot_outputs(folder).items():
-        if before.get(path) != stamp:
-            path.unlink(missing_ok=True)
-
-
-def _stop(signum, _frame):
-    raise SystemExit(128 + signum)
-
-
 def cmd_list(_args, _parser):
     for env in envs():
         print(env)
@@ -689,18 +651,10 @@ def cmd_build(args, parser):
     if secure_flavour and (args.for_update or args.rollback_from):
         parser.error("A secure image is a first install over USB, or a release signed offline. "
                      "It cannot replace ordinary firmware as an update.")
-    if flavour == "open":
-        for given, name in ((args.relay, "--relay"), (args.device, "--device"), (args.ca, "--ca")):
-            if given:
-                parser.error(f"{name} is for the cloud and secure flavours; {args.env} has no cloud.")
-    if args.relay and args.device:
-        parser.error("Choose --relay or a per-board --device kit, not both.")
-    if flavour != "open" and not (args.relay or args.device):
+    if flavour == "open" and args.relay:
+        parser.error(f"--relay is for the cloud and secure flavours; {args.env} has no cloud.")
+    if flavour != "open" and not args.relay:
         parser.error(f"{args.env} needs --relay ORIGIN, the relay it connects to. There is no default.")
-    if secure_flavour and args.device:
-        parser.error("A secure image is shared by every box: use --relay, not --device.")
-    if bool(args.device) != bool(args.ca):
-        parser.error("Supply --device and --ca together for a per-board build.")
     if not secure_flavour and (args.update_key or args.security is not None):
         parser.error("--update-key and --security are for the secure flavour only.")
     if args.rollback_from and not args.for_update:
@@ -710,8 +664,7 @@ def cmd_build(args, parser):
     if args.out and (args.out.exists() or ROOT in args.out.resolve().parents or args.out.resolve() == ROOT):
         parser.error("Choose a new private output folder outside the repository.")
     try:
-        settings = (shared_settings(args.relay) if args.relay
-                    else private_settings(args.device) if args.device else None)
+        settings = shared_settings(args.relay) if args.relay else None
         update = None
         if args.installed_info:
             info = json.loads(args.installed_info.read_bytes())
@@ -720,22 +673,22 @@ def cmd_build(args, parser):
                 if args.rollback_from:
                     update = with_rollback(update, board, args.rollback_from, settings)
             else:
-                check_controller(board, info, settings.get("MAC") if settings else None)
+                check_controller(board, info)
         options = build_options(board, flavour, update, stall_recovery=args.stall_recovery)
         secure = None
         if secure_flavour:
             security = 1 if args.security is None else args.security
             if not 1 <= security < 2**32:
                 raise ValueError("--security starts at 1.")
-            host, port = relay_address(args.relay)
+            server = "{}:{}".format(*relay_address(args.relay))
             secure = dict(board=PROFILES[board].box_board, security=security, keys=update_keys(args.update_key),
-                          server=f"{host}:{port}")
+                          server=server)
         installed = read_installed(args.installed_partitions)
         read_envs(INI.read_text())
         check_tree(ROOT)
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    ca = args.ca or (RELAY_ROOTS if settings else None)
+    ca = RELAY_ROOTS if settings else None
     inputs = build_inputs(args.env, settings, ca, secure, update, stall_recovery=args.stall_recovery)
     source = source_of(ROOT)
     env, dropped = pio_environment(os.environ, options)
@@ -743,49 +696,30 @@ def cmd_build(args, parser):
         print(f"Not passed to PlatformIO, so they cannot change the image: {', '.join(dropped)}")
     # Everything this build writes is private to its owner, as the header is.
     os.umask(0o077)
-    # A stop request runs the clean-up below, as an interrupt does.
-    signal.signal(signal.SIGTERM, _stop)
-    with TemporaryDirectory(prefix="mco-build-") as private:
-        build = ROOT / ".pio/build" / args.env
-        outputs = ROOT / "build_output"
-        before = None
-        if inputs["deviceKit"]:
-            # A per-board image holds its controller's token. Its objects go to
-            # a private build tree and cache, and the copies output_bins.py
-            # makes in build_output/ are removed again below.
-            env.update(PLATFORMIO_BUILD_DIR=str(Path(private) / "build"),
-                       PLATFORMIO_BUILD_CACHE_DIR=str(Path(private) / "cache"))
-            build = Path(private) / "build" / args.env
-            before = snapshot_outputs(outputs)
-        try:
-            # A record left by an earlier build must never describe this one,
-            # nor a header an earlier build left behind.
-            (build / INPUTS).unlink(missing_ok=True)
-            PRIVATE_HEADER.unlink(missing_ok=True)
-            secret = write_private_header(PRIVATE_HEADER, settings, ca, secure) if settings else None
-            with update_version(ROOT / "package.json") if update else nullcontext():
-                subprocess.run([pio(), "run", "-e", args.env], cwd=ROOT, env=env, check=True)
-        except (OSError, ValueError) as error:
-            parser.error(str(error))
-        except subprocess.CalledProcessError as error:
-            raise SystemExit(f"PlatformIO failed ({error.returncode}).") from None
-        finally:
-            if inputs["deviceKit"]:
-                PRIVATE_HEADER.unlink(missing_ok=True)
-                remove_new_outputs(before, outputs)
-        try:
-            image = (build / "firmware.bin").read_bytes()
-            manifest = checked(board, image, (build / "partitions.bin").read_bytes(), secret,
-                               installed, update, inputs)
-        except (OSError, ValueError) as error:
-            raise SystemExit(f"{args.env}: {error}") from None
-        if not inputs["deviceKit"]:
-            (build / INPUTS).write_text(json.dumps(inputs, indent=2) + "\n")
-        manifest["controllerInfoCompared"] = bool(args.installed_info)
-        manifest["source"] = source
-        if args.out:
-            write_out(args.out, build, image, manifest, shared=bool(settings) and not inputs["deviceKit"],
-                      first_install=update is None)
+    build = ROOT / ".pio/build" / args.env
+    try:
+        # A record left by an earlier build must never describe this one,
+        # nor a header an earlier build left behind.
+        (build / INPUTS).unlink(missing_ok=True)
+        PRIVATE_HEADER.unlink(missing_ok=True)
+        host = write_private_header(PRIVATE_HEADER, settings, ca, secure) if settings else None
+        with update_version(ROOT / "package.json") if update else nullcontext():
+            subprocess.run([pio(), "run", "-e", args.env], cwd=ROOT, env=env, check=True)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(f"PlatformIO failed ({error.returncode}).") from None
+    try:
+        image = (build / "firmware.bin").read_bytes()
+        manifest = checked(board, image, (build / "partitions.bin").read_bytes(), host,
+                           installed, update, inputs)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"{args.env}: {error}") from None
+    (build / INPUTS).write_text(json.dumps(inputs, indent=2) + "\n")
+    manifest["controllerInfoCompared"] = bool(args.installed_info)
+    manifest["source"] = source
+    if args.out:
+        write_out(args.out, build, image, manifest, shared=bool(settings), first_install=update is None)
     report(args.env, manifest, installed)
     print("Image verified. No device was flashed.")
 
@@ -824,8 +758,6 @@ def main(argv=None):
                             "security problem")
     build.add_argument("--update-key", type=Path, action="append", default=[], metavar="FIRMWARE_KEY_TXT",
                        help="secure, twice: the main and the spare public firmware key")
-    build.add_argument("--device", type=Path, help="cloud: a per-board device.json instead of --relay")
-    build.add_argument("--ca", type=Path, help="with --device: the one public root CA PEM of its relay")
     build.add_argument("--for-update", action="store_true",
                        help="build an application update for one previously inspected controller")
     build.add_argument("--installed-info", type=Path,

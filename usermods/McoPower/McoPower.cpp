@@ -20,9 +20,7 @@
 #include "mco_frame_clock.h"
 // After Arduino, which gives INADDR_NONE its own meaning.
 #include <lwip/sockets.h>
-#ifdef MCO_SHARED
 #include "Identity.h"
-#endif
 #ifdef MCO_SECURE
 #include "RemoteBox.h"
 #endif
@@ -37,9 +35,10 @@ using namespace mco_power;
 
 constexpr char host[] = MCO_HOST;
 constexpr char trust[] = MCO_CA_PEM;
-#ifdef MCO_SHARED
-// One image for every box. The board supplies both of these itself. They
-// are written before the network worker first reads them.
+// One image for every box, with no credential inside. The board supplies
+// both of these itself: its WLED identity, and the credential it made and
+// keeps in NVS (Identity.h). They are written before the network worker
+// first reads them.
 char identity[13]{};
 char token[44]{};
 std::atomic<bool> registered{false};
@@ -50,10 +49,6 @@ Claim claimRequest; // written only while claimWaiting is false
 // A locked box takes nothing from the relay but its own encrypted sessions.
 std::atomic<bool> cloudLeaving{false};
 char boxLabel[87]{};  // written only while claimWaiting is false
-#endif
-#else
-constexpr char identity[] = MCO_MAC;
-constexpr char token[] = MCO_DEVICE_TOKEN;
 #endif
 static_assert(sizeof(identity) == 13 && sizeof(token) == 44 && sizeof(host) <= 254 &&
               sizeof(trust) > 100 && MCO_PORT > 0 && MCO_PORT <= 65535,
@@ -83,7 +78,8 @@ std::atomic<uint32_t> clockSeconds{0};
 std::atomic<bool> updating{false};
 std::atomic<uint32_t> timerStatus{0};
 
-// Bind to the verified hardware ID, the kit and this exact firmware image.
+// Bind to the verified hardware ID and this exact firmware image. The
+// credential comes later, from the board itself; its ID is enough.
 // Keep only the opaque digest prefix. See esp_app_desc.h:35,54 and pinned
 // WLED ota_update.cpp:548–582 for the build's mbedTLS SHA-256 API.
 bool timerBinding(uint8_t (&binding)[16]) {
@@ -95,10 +91,6 @@ bool timerBinding(uint8_t (&binding)[16]) {
   const bool ok = mbedtls_sha256_starts(&ctx, 0) == 0 &&
       mbedtls_sha256_update(&ctx, app->app_elf_sha256, sizeof(hash)) == 0 &&
       mbedtls_sha256_update(&ctx, reinterpret_cast<const uint8_t*>(identity), sizeof(identity)) == 0 &&
-#ifndef MCO_SHARED
-      // A shared build gets its credential later. Its board ID is enough.
-      mbedtls_sha256_update(&ctx, reinterpret_cast<const uint8_t*>(token), sizeof(token)) == 0 &&
-#endif
       mbedtls_sha256_finish(&ctx, hash) == 0;
   mbedtls_sha256_free(&ctx);
   if (ok) memcpy(binding, hash, sizeof(binding));
@@ -241,10 +233,8 @@ class Connection {
     while (available() && uint32_t(millis() - started) < timeout) {
       const auto n = esp_tls_conn_read(tls, buffer, sizeof(buffer));
       if (n == ESP_TLS_ERR_SSL_WANT_READ || n == ESP_TLS_ERR_SSL_WANT_WRITE) {
-#ifdef MCO_SHARED
         // A new owner's phone is waiting. Do not finish an idle poll first.
         if (timeout > 20000 && claimWaiting.load()) return false;
-#endif
 #ifdef MCO_SECURE
         if (timeout > 20000 && cloudLeaving.load()) return false;
 #endif
@@ -358,7 +348,6 @@ public:
   }
 #endif
 
-#ifdef MCO_SHARED
   ClaimState claim() {
     char line[640];
 #ifdef MCO_SECURE
@@ -386,7 +375,6 @@ public:
     delete head;
     return result;
   }
-#endif
 
   bool open() {
     if (!available() || !memoryAvailable(true)) return false;
@@ -449,7 +437,6 @@ public:
 #endif
 };
 
-#ifdef MCO_SHARED
 void register_(Connection& session) {
   // Wi-Fi is up here, which esp_random needs.
   auto result = ClaimState::Failed;
@@ -464,7 +451,6 @@ void register_(Connection& session) {
   claimState.store(uint8_t(result));
   claimWaiting.store(false);
 }
-#endif
 
 void run(void*) {
   unsigned backoff = 2;
@@ -483,7 +469,6 @@ void run(void*) {
       continue;
     }
 #endif
-#ifdef MCO_SHARED
     if (claimWaiting.load()) {
       backoff = 2;
       Connection session;
@@ -499,7 +484,6 @@ void run(void*) {
       vTaskDelay(pdMS_TO_TICKS(500));
       continue;
     }
-#endif
     {
       Connection session;
       if (session.open()) {
@@ -510,7 +494,6 @@ void run(void*) {
       }
     }
     // Heap pressure and TLS failures must not turn into a reconnect storm.
-#ifdef MCO_SHARED
     for (uint32_t left = 1000 * backoff + esp_random() % 1000; left && !claimWaiting.load();) {
 #ifdef MCO_SECURE
       if (cloudLeaving.load()) break;
@@ -519,9 +502,6 @@ void run(void*) {
       vTaskDelay(pdMS_TO_TICKS(step));
       left -= step;
     }
-#else
-    vTaskDelay(pdMS_TO_TICKS(1000 * backoff + esp_random() % 1000));
-#endif
     if (backoff < 64) backoff *= 2;
   }
 }
@@ -714,9 +694,6 @@ bool writeLights(const mco_power::Zone& zone, Action action, const Options& opt)
 
 }  // namespace
 #ifdef MCO_SECURE
-#ifndef MCO_SHARED
-#error A locked box needs the shared build.
-#endif
 #include "BoxLock.h"
 #endif
 namespace {
@@ -742,7 +719,6 @@ class McoPower : public Usermod {
 public:
   void setup() override {
     // WLED's own canonical identity (wled.cpp:499–516,546, json.cpp:933).
-#ifdef MCO_SHARED
     if (escapedMac.length() != 12) return;
     memcpy(identity, escapedMac.c_str(), sizeof(identity));
     bool on = false;
@@ -755,9 +731,6 @@ public:
 #ifdef MCO_SECURE
     closeOtherWays();
     lockBox();
-#endif
-#else
-    if (strcmp(escapedMac.c_str(), identity)) return;
 #endif
     requests = xQueueCreate(1, sizeof(Request));
     replies = xQueueCreate(1, sizeof(Reply));
@@ -782,12 +755,12 @@ public:
   void onUpdateBegin(bool begin) override { updating.store(begin); }
 
   // 54ad04bd json.cpp:896, um_manager.cpp:41-45. Only advertise whether
-  // this board accepted its kit and has time for TLS. Never expose the
+  // McoPower is configured and has time for TLS. Never expose the
   // credential, relay address or provisioned identity in local diagnostics.
   void addToJsonInfo(JsonObject& root) override {
     root[F("mcoPower")] = !configured ? 0 : (available() ? 2 : 1);
     if (!configured) return;
-#if defined(MCO_SHARED) && !defined(MCO_SECURE)
+#ifndef MCO_SECURE
     // The phone needs the server's name and how far registration got. The
     // board's credential is never readable.
     JsonObject cloud = root.createNestedObject(F("mcoCloud"));
@@ -812,7 +785,7 @@ public:
     info[F("skipped")] = (status >> 16) & 255;
   }
 
-#if defined(MCO_SHARED) && !defined(MCO_SECURE)
+#ifndef MCO_SECURE
   // 54ad04bd json.cpp:509, um_manager.cpp:43-47. Reached from the home
   // network only: the tunnel's allowlist has no such key (Tunnel.h).
   void readFromJsonState(JsonObject& root) override {
@@ -852,15 +825,11 @@ public:
     if (watch) {
       checked = now;
       clockSeconds.store(uint32_t(currentTime() / 1000));
-#ifdef MCO_SHARED
       // No worker and no memory use until this box is wanted online.
 #ifdef MCO_SECURE
       const bool wanted = registered.load() || claimWaiting.load() || cloudLeaving.load();
 #else
       const bool wanted = registered.load() || claimWaiting.load();
-#endif
-#else
-      constexpr bool wanted = true;
 #endif
       if (wanted && !running && available() && (!lastStart || now - lastStart >= 30000) && memoryAvailable(true)) {
         lastStart = now;

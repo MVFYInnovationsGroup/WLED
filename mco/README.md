@@ -50,10 +50,10 @@ with less than 32 KiB of it and warns under 64 KiB.
 `--out` writes `firmware.bin`, `manifest.json`, `SHA256SUMS` and, for a shared
 first install, `factory.bin`. No device is ever flashed.
 
-The shared images carry no credential. The older per-board path
-(`--device`) still builds a device token into its image and is being removed;
-until then it builds in a private folder, and `build.py` deletes its header
-and the image copies WLED's build leaves in `build_output/` when it ends.
+No image carries a credential, and no build path puts one in. Each board makes
+its own credential when it is first registered and keeps it in its own
+protected storage (NVS). `McoPrivate.h` holds only the public values above,
+and `build.py` refuses an image that names a device token.
 
 ## Checking a release against its tag
 

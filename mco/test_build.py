@@ -28,8 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build  # noqa: E402
 from build import (FLAVOURS, INI, OCTA, PIN, PROFILES, RELAY_ROOTS, ROOT, UPDATE_VERSION,  # noqa: E402
                    build_inputs, build_options, canonical_origin, check_controller, check_tree,
-                   pio_environment, remove_new_outputs, snapshot_outputs,
-                   env_name, envs, for_update, parse_env, private_settings, read_envs,
+                   pio_environment, env_name, envs, for_update, parse_env, read_envs,
                    shared_settings, source_of, update_keys, update_version, verify_build_dir,
                    verify_image, with_rollback, write_private_header)
 
@@ -217,8 +216,8 @@ class BuildTests(unittest.TestCase):
                         arch="ESP32-S3" if s3 else "esp32", mac="02dead112233",
                         flash=profile.flash_mb, opt=15, psrSz=8 if board.endswith("_opi")
                         else 2 if board.endswith("_qspi") else 0)
-            secret = b"x" * 43 if profile.cloud else None
-            device = dict(HOST="power.example", PORT=8443, MAC=info["mac"]) if secret else None
+            device = shared_settings("https://power.example:8443") if profile.cloud else None
+            secret = device["HOST"].encode() if device else None
             flavour = "cloud" if device else "open"
             update = for_update(board, info, device)
             self.assertRegex(update.build_id, "^[a-f0-9]{32}$")
@@ -239,7 +238,7 @@ class BuildTests(unittest.TestCase):
             parts = layout(slot)
             raw = sample(profile.upstream_release, profile.flash_mb, 9 if s3 else 0, secret,
                          version="17.0.0-devV5-mco")
-            image = raw + b"mcoBuild\0" + update.build_id.encode() + bytes(512)
+            image = raw + (b"mcoCloud\0" if device else b"") + b"mcoBuild\0" + update.build_id.encode() + bytes(512)
             manifest = verify_image(board, image, parts, secret, parts, update)
             self.assertEqual(manifest["hardwareId"], info["mac"])
             self.assertEqual(manifest["fromVersion"], info["ver"])
@@ -273,8 +272,8 @@ class BuildTests(unittest.TestCase):
         board = "esp32dev_8M"
         info = dict(brand="WLED", release="ESP32_8M", ver="17.0.0-devV5",
                     arch="esp32", mac="02dead112233", flash=8, opt=1)
-        device = dict(HOST="power.example", PORT=443, MAC=info["mac"], DEVICE_TOKEN="x"*43)
-        for invalid in (dict(mac="02deadffffff"), dict(brand="MCO-SIM"), dict(opt=14),
+        device = shared_settings("https://power.example")
+        for invalid in (dict(mac="ffffffffffff"), dict(brand="MCO-SIM"), dict(opt=14),
                         dict(opt=True), dict(opt=65537), dict(ver=""), dict(ver="17.0.0-devV5-mco"),
                         dict(ver="18.0.0"), dict(ver="16.0.1", mcoBuild="a"*32, mcoFrame=1),
                         dict(ver="0.15.2"), dict(ver="17.0.0"), dict(mcoBuild=None),
@@ -285,7 +284,8 @@ class BuildTests(unittest.TestCase):
         for cloud in (dict(mcoFrame=1, mcoPower=0), dict(release="MCO_Frame_Cloud_ESP32_8M")):
             with self.assertRaises(ValueError):
                 for_update(board, dict(info, **cloud), None)
-        current = dict(info, ver="17.0.0-devV5-mco", mcoBuild="a"*32, mcoFrame=2, mcoPower=1)
+        current = dict(info, ver="17.0.0-devV5-mco", mcoBuild="a"*32, mcoFrame=2, mcoPower=1,
+                       mcoCloud=dict(host="power.example", port=443, on=True, state=2))
         update = for_update(board, current, device)
         self.assertEqual(update.from_build, current["mcoBuild"])
         self.assertEqual(update.origin, "https://power.example")
@@ -297,18 +297,17 @@ class BuildTests(unittest.TestCase):
         board = "esp32dev_8M"
         stock = dict(brand="WLED", release="ESP32_8M", ver="17.0.0-devV5",
                      arch="esp32", mac="02dead112233", flash=8, opt=1)
-        kit = dict(HOST="power.example", PORT=443, MAC=stock["mac"], DEVICE_TOKEN="x"*43)
         shared = shared_settings("https://power.example")
+        # A box running an image with its own kit compiled in, from before
+        # credentials left the image. A shared image would lose its phones.
         own = dict(stock, ver="17.0.0-devV5-mco", mcoBuild="a"*32, mcoFrame=2, mcoPower=1)
         cloud = lambda on: dict(own, mcoCloud=dict(host="power.example", port=443, on=on, state=0))  # noqa: E731
-        for info, device in ((stock, shared), (stock, kit), (own, kit),
-                             (cloud(True), shared), (cloud(False), shared), (cloud(False), kit)):
-            self.assertEqual(for_update(board, info, device).origin, "https://power.example")
-        for info, device, why in ((own, shared, "its own kit"), (dict(own, mcoPower=0), shared, "its own kit"),
-                                  (cloud(True), kit, "shared image"), (dict(own, mcoLock=1), shared, "locked"),
-                                  (dict(own, mcoLock=1), kit, "locked")):
+        for info in (stock, cloud(True), cloud(False)):
+            self.assertEqual(for_update(board, info, shared).origin, "https://power.example")
+        for info, why in ((own, "its own kit"), (dict(own, mcoPower=0), "its own kit"),
+                          (dict(own, mcoLock=1), "locked"), (dict(cloud(True), mcoLock=1), "locked")):
             with self.assertRaisesRegex(ValueError, why):
-                for_update(board, info, device)
+                for_update(board, info, shared)
 
     def test_a_registered_controller_stays_with_its_server(self):
         board = "esp32dev_8M"
@@ -328,44 +327,47 @@ class BuildTests(unittest.TestCase):
         # Nobody registered it yet, so there is nothing to lose.
         for_update(board, info(on=False), shared_settings("https://other.example.test"))
 
+    # --- No credential in any image (the project's decision record) --------
+
+    def test_device_kit_option_is_gone(self):
+        # Per-board token images are dropped: there is no option to ask for one.
+        cloud = env_name("esp32dev_8M", "cloud")
+        for args in (["--device", "x"],
+                     ["--relay", "https://relay.example.test", "--device", "kit.json"],
+                     ["--relay", "https://relay.example.test", "--ca", str(RELAY_ROOTS)]):
+            made = run_build("build", "--env", cloud, *args)
+            self.assertEqual(made.returncode, 2, (args, made.stderr))
+            self.assertIn("unrecognized arguments", made.stderr, args)
+        self.assertFalse(hasattr(build, "private_settings"))
+
+    def test_image_with_device_token_is_refused(self):
+        board = "esp32dev_8M"
+        parts = layout(0x200000)
+        opened = sample(PROFILES[board].release(False))
+        host = b"relay.example.test"
+        cloud = sample(PROFILES[board].release(True), secret=host) + b"mcoCloud\0"
+        verify_image(board, opened, parts, None)
+        verify_image(board, cloud, parts, host)
+        for name in (b"MCO_DEVICE_TOKEN", b"DEVICE_TOKEN"):
+            for image, secret in ((opened, None), (cloud, host)):
+                for marked in (image + name + b"\0", name + image):
+                    with self.assertRaisesRegex(ValueError, "credential"):
+                        verify_image(board, marked, parts, secret)
+
+    def test_no_firmware_source_names_a_device_token(self):
+        # Identity.h, the board's own credential in NVS, is the only source.
+        forbidden = re.compile(rb"MCO_DEVICE_TOKEN|\bMCO_MAC\b")
+        found = [path.relative_to(ROOT).as_posix()
+                 for folder in ("usermods", "wled00") for path in sorted((ROOT / folder).rglob("*"))
+                 if path.is_file() and forbidden.search(path.read_bytes())]
+        self.assertEqual(found, [])
+
     def test_a_locked_image_is_never_an_ordinary_update(self):
         for extra in (["--for-update"], ["--rollback-from", "x"]):
             made = run_build("build", "--env", env_name("esp32dev_8M", "secure"),
                              "--relay", "https://power.example", *extra)
             self.assertEqual(made.returncode, 2)
             self.assertIn("cannot replace ordinary firmware", made.stderr)
-
-    def test_private_header(self):
-        data = dict(origin="https://power.example:8443", mac="001122334455", token="x"*43)
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "device.json"
-            path.write_text(json.dumps(data))
-            path.chmod(0o600)
-            values = private_settings(path)
-            self.assertEqual(values["PORT"], 8443)
-            self.assertEqual(values["HOST"], "power.example")
-            self.assertEqual(values["DEVICE_TOKEN"], "x"*43)
-            for invalid in ({}, [], {"mac": "aabbccddeeff"}, {**data, "mac": None}):
-                path.write_text(json.dumps(invalid))
-                with self.assertRaises(ValueError):
-                    private_settings(path)
-            for field, bad in (
-                ("origin", "http://host.example"),
-                ("origin", "https://user@server.example"),
-                ("origin", "https://server.example/other"),
-                ("origin", "https://127.0.0.1"),
-                ("origin", "https://server.example:0"),
-                ("mac", "000000000000"),
-                ("mac", "123456"),
-                ("token", 'short"'),
-            ):
-                path.write_text(json.dumps({**data, field: bad}))
-                with self.assertRaises(ValueError):
-                    private_settings(path)
-            path.write_text(json.dumps(data))
-            path.chmod(0o644)
-            with self.assertRaises(ValueError):
-                private_settings(path)
 
     def test_build_variants_are_separate(self):
         original = INI.read_bytes()
@@ -423,36 +425,37 @@ class BuildTests(unittest.TestCase):
     def test_only_matching_images_and_layouts_can_leave_the_build_tree(self):
         board = "esp32dev_8M"
         release = "MCO_Frame_Cloud_ESP32_8M"
-        token = b"x" * 43
-        image = sample(release, secret=token)
+        host = b"relay.example.test"
+        image = sample(release, secret=host) + b"mcoCloud\0"
         expected = layout(0x200000)
-        manifest = verify_image(board, image, expected, token)
+        manifest = verify_image(board, image, expected, host)
         self.assertEqual(manifest["board"], board)
         self.assertEqual(manifest["otaSlotBytes"], 2097152)
         self.assertEqual(manifest["imageBytes"], len(image))
         self.assertEqual(manifest["wledVersion"], "17.0.0-devV5")
         self.assertEqual(manifest["psram"], "none")
         self.assertFalse(manifest["installedLayoutCompared"])
-        confirmed = verify_image(board, image, expected, token, expected + b"\xff" * 32)
+        confirmed = verify_image(board, image, expected, host, expected + b"\xff" * 32)
         self.assertTrue(confirmed["installedLayoutCompared"])
         with self.assertRaises(ValueError):
-            verify_image(board, image, expected, token, layout(0x180000))
-        self.assertNotIn(token.decode(), json.dumps(manifest))
+            verify_image(board, image, expected, host, layout(0x180000))
         bad_cases = [
-            (image, layout(0x300000), token),
-            (image, expected[:64] + expected[96:], token),
-            (image, expected[:90], token),
-            (image, expected.replace(b"spiffs", b"random"), token),
-            (image + bytes(2097152), expected, token),
-            (sample(release, chip=9, secret=token), expected, token),
-            (sample(release, size=4, secret=token), expected, token),
-            (sample("MCO_Octa_V4", secret=token), expected, token),
+            (image, layout(0x300000), host),
+            (image, expected[:64] + expected[96:], host),
+            (image, expected[:90], host),
+            (image, expected.replace(b"spiffs", b"random"), host),
+            (image + bytes(2097152), expected, host),
+            (sample(release, chip=9, secret=host) + b"mcoCloud\0", expected, host),
+            (sample(release, size=4, secret=host) + b"mcoCloud\0", expected, host),
+            (sample("MCO_Octa_V4", secret=host) + b"mcoCloud\0", expected, host),
             (image, expected, None),
-            (image, expected, b"y" * 43),
-            (image.replace(b"mcoPower", b"mismatch"), expected, token),
-            (image.replace(b"mcoTimers", b"noTimers!"), expected, token),
-            (image[:0x20] + bytes(4) + image[0x24:], expected, token),
-            (image[:0xB0] + bytes(32) + image[0xD0:], expected, token),
+            (image, expected, b"other.example.test"),
+            (image.replace(b"mcoPower", b"mismatch"), expected, host),
+            (image.replace(b"mcoTimers", b"noTimers!"), expected, host),
+            (image[:0x20] + bytes(4) + image[0x24:], expected, host),
+            (image[:0xB0] + bytes(32) + image[0xD0:], expected, host),
+            # A cloud image without mcoCloud would be one with its own kit inside.
+            (image.replace(b"mcoCloud", b"notCloud"), expected, host),
         ]
         for binary, partitions, secret in bad_cases:
             with self.assertRaises(ValueError):
@@ -468,24 +471,24 @@ class BuildTests(unittest.TestCase):
                     flash=8, mac="aabbccddeeff")
         for bad in (dict(psram=431200), dict(psram=0), dict(psram=1, psrSz=0)):
             with self.assertRaises(ValueError):
-                check_controller("esp32dev_8M", {**info, **bad}, None)
+                check_controller("esp32dev_8M", {**info, **bad})
 
     def test_offline_info_rejects_other_device_or_memory_configuration(self):
         board = "esp32s3dev_8MB_opi"
         mac = "aabbccddeeff"
         info = dict(brand="WLED", release="ESP32-S3_8MB_opi", arch="ESP32-S3",
                     flash=8, psrSz=8, mac=mac)
-        check_controller(board, info, mac)
-        check_controller(board, dict(info, release="MCO_Frame_Cloud_S3_8M_opi"), mac)
+        check_controller(board, info)
+        check_controller(board, dict(info, release="MCO_Frame_Cloud_S3_8M_opi"))
         for bad in (dict(brand="MCO-SIM"), dict(release="ESP32-S3_8MB_qspi"),
                     dict(arch="esp32"), dict(flash=16), dict(psrSz=0), dict(psrSz=33),
-                    dict(mac="aabbccddeeee"), dict(mac=None)):
+                    dict(mac="000000000000"), dict(mac="AABBCCDDEEFF"), dict(mac=None)):
             with self.assertRaises(ValueError):
-                check_controller(board, {**info, **bad}, mac)
+                check_controller(board, {**info, **bad})
         for name in ("esp32dev", "esp32dev_8M", OCTA):
             profile = PROFILES[name]
             check_controller(name, dict(brand="WLED", release=profile.upstream_release,
-                                        arch="esp32", flash=profile.flash_mb, mac=mac), None)
+                                        arch="esp32", flash=profile.flash_mb, mac=mac))
 
     def test_every_tool_spells_a_server_the_same(self):
         host = "https://relay.example.test"
@@ -516,24 +519,27 @@ class BuildTests(unittest.TestCase):
             self.assertIn("8443", dest.read_text())
             self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["McoPrivate.h"])
         self.assertEqual(secret, b"cloud.example.com")
-        self.assertIn("#define MCO_SHARED 1", header)
         self.assertEqual(header.count("BEGIN CERTIFICATE"), 2)
-        for private in ("MCO_MAC", "DEVICE_TOKEN"):
+        for private in ("MCO_MAC", "DEVICE_TOKEN", "MCO_SHARED"):
             self.assertNotIn(private, header)
-        # A per-board kit still takes exactly one root.
-        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
-            write_private_header(Path(tmp) / "McoPrivate.h", dict(HOST="a.example", PORT=443, MAC="001122334455",
-                                                                  DEVICE_TOKEN="x" * 43), roots, None)
+        # The header names a server and nothing else: a per-board kit's fields
+        # are refused, and nothing is written.
+        for kit in (dict(HOST="a.example", PORT=443, MAC="001122334455", DEVICE_TOKEN="x" * 43),
+                    dict(HOST="a.example", PORT=443, DEVICE_TOKEN="x" * 43), dict(HOST="a.example")):
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(ValueError, "credential"):
+                    write_private_header(Path(tmp) / "McoPrivate.h", kit, roots, None)
+                self.assertEqual(list(Path(tmp).iterdir()), [])
         release = PROFILES[OCTA].release(True)
         image = sample(release, size=16, secret=secret)
         parts = layout(0x300000)
-        self.assertTrue(verify_image(OCTA, image + b"mcoCloud", parts, secret, shared=True)["shared"])
+        self.assertTrue(verify_image(OCTA, image + b"mcoCloud", parts, secret)["shared"])
         # A build must say whether it locks the box, and the image must agree.
         keys = ["04" + "11" * 64, "04" + "22" * 64]
         lock = dict(board=PROFILES[OCTA].box_board, security=3, keys=keys, server="cloud.example.com:443")
         points = b"".join(map(bytes.fromhex, keys))
         locked = b"mcoBoxX-MCO-SealedmcoServer=cloud.example.com:443\0"
-        made = verify_image(OCTA, image + locked + points, parts, secret, shared=True, secure=lock)
+        made = verify_image(OCTA, image + locked + points, parts, secret, secure=lock)
         self.assertEqual((made["secure"], made["security"], made["updateKeys"]), (True, 3, keys))
         for body, secure in ((image + locked, None), (image + b"mcoCloud" + points, lock),
                              (image + locked + points[:65], lock),
@@ -542,10 +548,10 @@ class BuildTests(unittest.TestCase):
                              (image + locked + b"mcoCloud" + points, lock),
                              (image + locked + b"X-MCO-Tunnel" + points, lock)):
             with self.assertRaises(ValueError):
-                verify_image(OCTA, body, parts, secret, shared=True, secure=secure)
-        for body, shared in ((image, True), (image + b"mcoCloud", False)):
-            with self.assertRaises(ValueError):
-                verify_image(OCTA, body, parts, secret, shared=shared)
+                verify_image(OCTA, body, parts, secret, secure=secure)
+        # An unlocked cloud image must report its registration (mcoCloud).
+        with self.assertRaises(ValueError):
+            verify_image(OCTA, image, parts, secret)
 
     def test_every_board_keeps_the_box_board_name_the_original_compiled(self):
         # MCO_BOARD and the manifest's board go into the signed release header,
@@ -570,27 +576,6 @@ class BuildTests(unittest.TestCase):
             write_private_header(dest, shared_settings("https://relay.example.test"), RELAY_ROOTS,
                                  dict(board=octa.box_board, security=1, keys=inputs["updateKeys"]))
             self.assertIn('#define MCO_BOARD "quinled_octa_v4_ucs7604"', dest.read_text())
-
-    def test_a_per_board_build_leaves_no_copy_of_its_image_in_the_tree(self):
-        # pio-scripts/output_bins.py copies every image into build_output/.
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "build_output"
-            (out / "release").mkdir(parents=True)
-            kept = out / "release" / "WLED_older.bin"
-            kept.write_bytes(b"an earlier open build")
-            replaced = out / "map" / "mco_esp32dev_8M_cloud.map"
-            replaced.parent.mkdir()
-            replaced.write_bytes(b"old")
-            before = snapshot_outputs(out)
-            (out / "firmware").mkdir()
-            (out / "firmware" / "mco_esp32dev_8M_cloud.bin").write_bytes(b"token inside")
-            (out / "release" / "WLED_17.0.0-devV5_MCO_Frame_Cloud_ESP32_8M.bin").write_bytes(b"token inside")
-            replaced.write_bytes(b"a new map, longer")
-            remove_new_outputs(before, out)
-            self.assertEqual(sorted(p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()),
-                             ["release/WLED_older.bin"])
-            self.assertEqual(kept.read_bytes(), b"an earlier open build")
-            remove_new_outputs(snapshot_outputs(Path(tmp) / "absent"), Path(tmp) / "absent")  # no folder, no error
 
     def test_a_callers_platformio_settings_never_change_an_image(self):
         caller = {"PATH": "/bin", "HOME": "/home/x", "PLATFORMIO_CORE_DIR": "/core",
@@ -716,8 +701,6 @@ class BuildTests(unittest.TestCase):
                 (["--env", env_name("esp32dev", "cloud"), "--relay", "https://relay.example.test"], "unknown env"),
                 (["--env", env_name("esp32dev_8M", "cloud"), "--relay", "http://relay.example.test"],
                  "Invalid relay origin"),
-                (["--env", env_name("esp32dev_8M", "cloud"), "--relay", "https://relay.example.test",
-                  "--device", "kit.json"], "not both"),
                 (["--env", env_name(OCTA, "open"), "--stall-recovery"], "generic ESP32"),
                 (["--env", env_name("esp32dev_8M", "open"), "--out", str(ROOT / "mco/out")], "outside"),
         ):
@@ -736,27 +719,23 @@ class BuildTests(unittest.TestCase):
             "ca": {"file": "usermods/McoPower/relay-roots.pem",
                    "sha256": hashlib.sha256(RELAY_ROOTS.read_bytes()).hexdigest()},
             "security": 4, "updateKeys": keys, "stallRecovery": True, "rollback": False,
-            "deviceKit": False, "update": None,
+            "update": None,
         })
         opened = build_inputs(env_name(OCTA, "open"), None, None, None, None)
         self.assertEqual((opened["relay"], opened["ca"], opened["security"], opened["updateKeys"]),
                          (None, None, None, None))
-        # A per-board kit's token is a credential: never an input.
-        kit = dict(HOST="power.example", PORT=443, MAC="001122334455", DEVICE_TOKEN="t" * 43)
+        # An update's binding is an input too. No input is a credential.
+        settings = shared_settings("https://relay.example.test")
         info = dict(brand="WLED", release="ESP32_8M", ver="17.0.0-devV5", arch="esp32",
                     mac="001122334455", flash=8, opt=1)
-        update = for_update("esp32dev_8M", info, kit)
-        with tempfile.TemporaryDirectory() as tmp:
-            ca = Path(tmp) / "one-root.pem"
-            ca.write_text(RELAY_ROOTS.read_text().split("-----END CERTIFICATE-----")[0]
-                          + "-----END CERTIFICATE-----\n")
-            device = build_inputs(env_name("esp32dev_8M", "cloud"), kit, ca, None, update)
-        self.assertNotIn("t" * 43, json.dumps(device))
-        self.assertNotIn("TOKEN", json.dumps(device))
-        self.assertTrue(device["deviceKit"])
-        self.assertEqual(device["ca"]["file"], "one-root.pem")
-        self.assertEqual(device["update"]["buildId"], update.build_id)
-        self.assertEqual(device["update"]["release"], "ESP32_8M")
+        update = for_update("esp32dev_8M", info, settings)
+        cloud = build_inputs(env_name("esp32dev_8M", "cloud"), settings, RELAY_ROOTS, None, update)
+        self.assertNotIn("TOKEN", json.dumps(cloud))
+        self.assertNotIn("deviceKit", cloud)
+        self.assertEqual(cloud["ca"]["file"], "usermods/McoPower/relay-roots.pem")
+        self.assertEqual(cloud["update"]["buildId"], update.build_id)
+        self.assertEqual(cloud["update"]["release"], "ESP32_8M")
+        self.assertEqual(cloud["update"]["origin"], "https://relay.example.test")
         self.assertEqual(PIN, (ROOT / "mco/BASE").read_text().split()[0])
 
     def test_verify_reads_what_the_build_recorded(self):
