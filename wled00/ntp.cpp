@@ -1,5 +1,6 @@
 #include "src/dependencies/timezone/Timezone.h"
 #include "wled.h"
+#include "mco_frame_clock.h"
 #include "fcn_declare.h"
 #include "asyncDNS.h"
 #include <memory>
@@ -22,7 +23,7 @@ static IPAddress ntpServerIP;
  * Acquires time from NTP server
  */
 //#define WLED_DEBUG_NTP
-#define NTP_SYNC_INTERVAL 42000UL //Get fresh NTP time about twice per day
+#define NTP_SYNC_INTERVAL 600UL
 
 static Timezone* tz;
 
@@ -324,6 +325,7 @@ static bool checkNTPResponse()
 
   toki.adjust(departed, offset);
   toki.setTime(departed, TOKI_TS_NTP);
+  mco_frame::recordResponse();
 
   #ifdef WLED_DEBUG_NTP
   Serial.print("Arrived: ");
