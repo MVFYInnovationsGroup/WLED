@@ -11,8 +11,9 @@
 // on /ws (ws.cpp), or a JSON command over UDP (udp.cpp) or MQTT (mqtt.cpp).
 // `remoteIp` is the sender's address as uint32_t(IPAddress) gives it
 // (wled.cpp:807 at 54ad04bd), so loopback is uint32_t(IPAddress(127, 0, 0, 1)).
-// False refuses the change: WLED answers 403 over HTTP and drops it
-// everywhere else. The default admits everything.
+// False refuses the change: WLED answers 403 over HTTP, {"error":1}
+// (ERR_DENIED) on /ws, and drops it everywhere else. The default admits
+// everything.
 bool mcoAdmitState(const uint8_t* data, size_t len, uint32_t remoteIp);
 
 // The sender UDP and MQTT pass: a datagram's source address can be forged,

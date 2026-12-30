@@ -114,6 +114,9 @@ inline Config& settings() {
 }
 
 // A frame group is configured when the plan lists at least one page.
+// Read without the JSON lock that configure() holds while it writes the
+// plan: a tolerated race, since a one-byte count read early or late only
+// moves the next NTP request.
 inline bool grouped() {
   return settings().plan.count != 0;
 }

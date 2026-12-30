@@ -122,12 +122,23 @@ void rollback_below_floor_is_update_needed() {
   CHECK(owner.ask("GET", "/json/state") == 200 && owner.ask("POST", "/json/state", "{\"on\":true}") == 200);
   // What it may still do: list the phones, and a phone may leave.
   CHECK(owner.ask("MCO", "phones") == 200 && owner.body.find("\"name\":\"Wife\"") != std::string::npos);
+  const std::string image(2000, 'i');
+  // What a command it keeps refuses stays refused: the gate lets those
+  // through to the box's own checks, it never answers them itself.
+  {
+    Link s(rig, stranger);
+    CHECK(s.ask("MCO", "phones") == 403 && s.ask("MCO", "leave") == 403);
+    CHECK(s.ask("MCO", "release-check", rig.main.release(image, "esp32dev_8M", 4)) == 403);
+  }
   {
     Link w(rig, wife);
+    CHECK(w.ask("MCO", "release-check", rig.main.release(image, "esp32dev_8M", 4)) == 403);
+    CHECK(w.ask("MCO", "release-check", rig.main.release(image, "esp32dev_8M", 3)) == 403);
+    CHECK(w.ask("MCO", "update", image) == 403 && rig.slot.next.empty());
+    CHECK(rig.flash.saves == saves);
     CHECK(w.ask("MCO", "phones") == 200 && w.ask("MCO", "leave") == 200 && !rig.roster.find(wife.pub));
   }
   // And update: a release below the floor is older, one at the floor installs.
-  const std::string image(2000, 'i');
   CHECK(owner.ask("MCO", "release-check", rig.main.release(image, "esp32dev_8M", 3)) == 426);
   CHECK(owner.ask("MCO", "release-check", rig.main.release(image, "esp32dev_8M", 4)) == 200);
   CHECK(owner.ask("MCO", "update", image) == 200 && rig.slot.next == image);

@@ -65,6 +65,10 @@ inline bool viaSetupAp(const ApView& v) {
   if (!v.ap) return false;
   return v.local == v.ap || (v.peer & v.mask) == (v.ap & v.mask);
 }
+// The same question for a web request to WLED's server (BoxGuard): there an
+// unowned box admits more on the AP (rules::refused), so failing closed is
+// the other way round, and what is not known is not the AP.
+inline bool webViaSetupAp(const ApView& v) { return v.known && viaSetupAp(v); }
 
 // `Clock` supplies static uint32_t uptime(), in milliseconds, and
 // static bool stopping(), checked while waiting. Clock::Guard keeps the relay's

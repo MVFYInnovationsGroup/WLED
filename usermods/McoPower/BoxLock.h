@@ -238,8 +238,14 @@ constexpr char boxServer[] = "mcoServer=" MCO_HOST ":" MCO_TEXT(MCO_PORT);
 class BoxGuard : public AsyncWebHandler {
   static bool refused(AsyncWebServerRequest* request) {
     AsyncClient* client = request->client();
+    // Over the setup AP as the encrypted port tells it (webViaSetupAp): the
+    // box's AP address, or a phone on the AP's network that dialed the box's
+    // home address. All in network order, as BoxAddress reads them. A client
+    // with no connection left reports 0.
+    const uint32_t local = client->localIP(), peer = client->remoteIP();
+    const uint32_t ap = apActive ? uint32_t(WiFi.softAPIP()) : 0, mask = WiFi.softAPSubnetMask();
     const rules::WebAsk ask{request->url().c_str(), client->remoteIP() == IPAddress(127, 0, 0, 1),
-                            apActive && client->localIP() == WiFi.softAPIP()};
+                            webViaSetupAp({local != 0 && peer != 0, local, peer, ap, mask})};
     return rules::refused(ask, {boxOwned.load(), boxApps.load()});
   }
 public:

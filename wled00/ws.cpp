@@ -52,9 +52,11 @@ void wsEvent(AsyncWebSocket * server, AsyncWebSocketClient * client, AwsEventTyp
         }
 
         // A state change, before it is parsed (mco_hooks.h). Refused, the
-        // frame is dropped as one that does not parse is.
+        // frame is answered as the busy case above is, with an error code:
+        // ERR_DENIED, which the /json POST answers with its 403.
         if (!mcoAdmitState(data, len, uint32_t(client->remoteIP()))) {
           releaseJSONBufferLock();
+          client->text(F("{\"error\":1}")); // ERR_DENIED
           return;
         }
 

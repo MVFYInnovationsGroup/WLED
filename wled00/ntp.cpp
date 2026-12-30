@@ -26,6 +26,9 @@ static IPAddress ntpServerIP;
  */
 //#define WLED_DEBUG_NTP
 #define NTP_SYNC_INTERVAL 42000UL //Get fresh NTP time about twice per day
+// A failed lookup pauses by the interval less 300 s (below), so the stock
+// interval must stay above 300 s, as mco_frame::fastNtpSeconds does.
+static_assert(NTP_SYNC_INTERVAL > 300, "a failed lookup subtracts 300 s");
 
 // Frames and dated starts need a fresher clock than stock (mco_frame_plan.h).
 static uint32_t ntpSyncSeconds()

@@ -398,6 +398,14 @@ static void accept_on_setup_ap_is_closed() {
   CHECK(!viaSetupAp({true, home, atHome, 0, 0}) && !viaSetupAp({true, home, onAp, 0, 0}));
   // Addresses it could not read close the connection.
   CHECK(viaSetupAp({false, home, atHome, ap, mask}) && viaSetupAp({false, home, atHome, 0, 0}));
+  // The web guard asks the same, by the same test: a phone on the AP is
+  // there at either of the box's addresses. There the AP is where an unowned
+  // box admits more, so an address it could not read is not the AP's.
+  CHECK(webViaSetupAp({true, ap, onAp, ap, mask}) && webViaSetupAp({true, home, onAp, ap, mask}));
+  CHECK(webViaSetupAp({true, ap, atHome, ap, mask}));
+  CHECK(!webViaSetupAp({true, home, atHome, ap, mask}));
+  CHECK(!webViaSetupAp({true, ap, onAp, 0, 0}) && !webViaSetupAp({true, home, onAp, 0, 0}));
+  CHECK(!webViaSetupAp({false, ap, onAp, ap, mask}) && !webViaSetupAp({false, home, atHome, 0, 0}));
 }
 
 static void same_phone_replaces_its_older_session() {

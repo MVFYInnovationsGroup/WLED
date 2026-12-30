@@ -153,10 +153,13 @@ class StateHooks(unittest.TestCase):
                 "      releaseJSONBufferLock();\n"
                 "      serveJsonError(request, 403, ERR_DENIED);\n",
                 "deserializeJson(*pDoc, (uint8_t*)(request->_tempObject))")
-        # A /ws text frame (upstream ws.cpp:48-53).
+        # A /ws text frame (upstream ws.cpp:48-53), refused with ERR_DENIED
+        # as the other refusals on that socket answer (upstream ws.cpp:49).
         between(self, "ws.cpp", "requestJSONBufferLock(JSON_LOCK_WS_RECEIVE)",
                 "if (!mcoAdmitState(data, len, uint32_t(client->remoteIP()))) {\n"
-                "          releaseJSONBufferLock();\n          return;\n",
+                "          releaseJSONBufferLock();\n"
+                "          client->text(F(\"{\\\"error\\\":1}\")); // ERR_DENIED\n"
+                "          return;\n",
                 "deserializeJson(*pDoc, data, len)")
 
     def test_udp_and_mqtt(self):
@@ -208,7 +211,11 @@ class FramePatches(unittest.TestCase):
                      "mco_frame::ntpInterval(mco_dates::any(timers), NTP_SYNC_INTERVAL)"):
             self.assertEqual(ntp.count(hook), 1, hook)
         self.assertEqual(ntp.count("1000*ntpSyncSeconds()"), 2)
-        self.assertEqual(ntp.count("NTP_SYNC_INTERVAL"), 2)
+        # The stock interval must stay above the 300 s a failed lookup
+        # subtracts from it (upstream ntp.cpp:241), as the fast one does.
+        self.assertEqual(ntp.count("static_assert(NTP_SYNC_INTERVAL > 300, "), 1)
+        self.assertLess(ntp.index("#define NTP_SYNC_INTERVAL"), ntp.index("static_assert(NTP_SYNC_INTERVAL"))
+        self.assertEqual(ntp.count("NTP_SYNC_INTERVAL"), 3)
         # Only a real NTP response stamps the clock, never a DNS retry.
         self.assertContains("ntp.cpp",
                             "  toki.setTime(departed, TOKI_TS_NTP);\n  mco_frame::recordResponse();\n")
