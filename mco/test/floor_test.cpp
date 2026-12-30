@@ -241,8 +241,6 @@ void write_failure_retries_next_boot() {
   CHECK(flash.saves == 2 && flash.kept.floor == 4);
 }
 
-// The health signal's session: a handshake, then one request answered. Both
-// the home port and the relay hand each request to SecureBox::serve.
 // What secureRun asks before it settles the other OTA slot (OtherSlot.h):
 // whether this image has proven healthy this boot, after the floor's own step.
 void healthy_says_when_this_image_has_proven_itself() {
@@ -273,6 +271,8 @@ void healthy_says_when_this_image_has_proven_itself() {
   CHECK(!below.healthy(healthy * 10, 9) && raised.saves == 0);
 }
 
+// The health signal's session: a handshake, then one request answered. Both
+// the home port and the relay hand each request to SecureBox::serve.
 void sessions_done_counts_answered_sessions() {
   Rig rig;
   Pair primary, stranger;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 // Virtual controller for the interop test of the app's client, which drives
-// it from the other side. stdin carries the unmodified HTTP stream. stdout requests a poll or supplies the POST body.
+// it from the other side. stdin carries the unmodified HTTP stream. stdout
+// requests a poll or supplies the POST body.
 #include <chrono>
 #include <cstdio>
 #include <iostream>

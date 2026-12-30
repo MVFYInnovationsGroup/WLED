@@ -59,8 +59,11 @@ inline bool refused(const WebAsk& ask, const BoxView& box) {
   // Updates have to be signed, so nobody uses WLED's own page.
   if (firmwarePath(ask.url)) return true;
   if (ask.loopback) return false;
-  // A box nobody owns yet gets its Wi-Fi over its own setup network, and
-  // nothing else: not the lights, not a restart.
+  // A box nobody owns yet gets its Wi-Fi over its own setup network. There
+  // the lights and WLED's HTTP API are refused; the rest of WLED's setup
+  // pages are not. /reset (wled_server.cpp:423), the settings POSTs, /upload
+  // and /edit pass, and a restart of a box nobody owns is no worse than
+  // pulling its plug.
   if (!box.owned && ask.viaSetupAp) return winPath(ask.url);
   return !(box.apps && appPath(ask.url));
 }
