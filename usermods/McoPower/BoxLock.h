@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: EUPL-1.2
+#pragma once
+// The locked box on the device (ADR 0026): its key and phone list in NVS,
+// the encrypted port, and refusal of every other way in. Included by
+// McoPower.cpp in builds with MCO_SECURE. References are to WLED 54ad04bd.
+#include <atomic>
+#include <new>
+#include <esp_ota_ops.h>
+#include <esp_system.h>
+#include <Update.h>
+#include <nvs.h>
+#include "NoiseCrypto.h"
+#include "RemoteBox.h"
+#include "SecureServer.h"
+#include "UpdatePause.h"
+
+namespace {
+
+std::atomic<bool> boxOwned{true};   // assume the strict case until known
+std::atomic<bool> boxApps{false};
+char boxPublic[65]{};               // written once, before boxState is ready
+char boxImage[65]{};                // the running firmware, for the same moment
+std::atomic<uint8_t> boxState{0};   // 0 starting, 1 ready, 2 storage damaged
+
+struct BoxStore {
+  static constexpr char space[] = "mco_box";
+  static bool read(const char* name, void* to, size_t want, Load& result) {
+    nvs_handle_t handle;
+    const auto opened = nvs_open(space, NVS_READONLY, &handle);
+    if (opened == ESP_ERR_NVS_NOT_FOUND) { result = Load::Empty; return false; }
+    if (opened != ESP_OK) { result = Load::Failed; return false; }
+    size_t size = want;
+    const auto got = nvs_get_blob(handle, name, to, &size);
+    nvs_close(handle);
+    result = got == ESP_OK && size == want ? Load::Found : got == ESP_ERR_NVS_NOT_FOUND ? Load::Empty : Load::Failed;
+    return result == Load::Found;
+  }
+  static bool write(const char* name, const void* from, size_t size) {
+    nvs_handle_t handle;
+    if (nvs_open(space, NVS_READWRITE, &handle) != ESP_OK) return false;
+    const bool ok = nvs_set_blob(handle, name, from, size) == ESP_OK && nvs_commit(handle) == ESP_OK;
+    nvs_close(handle);
+    return ok;
+  }
+  Load load(RosterRecord& out) { Load r; read("phones", &out, sizeof(out), r); return r; }
+  bool save(const RosterRecord& r) {
+    if (!write("phones", &r, sizeof(r))) return false;
+    boxOwned.store(r.count != 0);
+    return true;
+  }
+};
+
+struct BoxPolicy {
+  uint8_t passes[32]{};
+  bool passesReady = false;
+  const uint8_t* pass() const { return passesReady ? passes : nullptr; }
+  Cloud cloud() const {
+    return {host, unsigned(MCO_PORT), registered.load() || claimWaiting.load(), claimState.load()};
+  }
+  // The network worker does the talking. This only says what is wanted.
+  bool cloud(bool on, const char* label) {
+    if (!on) {
+      if (registered.load() || claimWaiting.load()) {
+        if (!Identity::mark(2)) return false;
+        cloudLeaving.store(true);
+      }
+      registered.store(false);
+      claimWaiting.store(false);
+      claimState.store(uint8_t(ClaimState::Idle));
+      return true;
+    }
+    if (claimWaiting.load() || !passesReady) return false;
+    char kept[87]{};
+    Load found;
+    if (label) {
+      if (!BoxStore::write("label", label, 86)) return false;
+    } else label = BoxStore::read("label", kept, 86, found) && Claim::labelValid(kept) ? kept : nullptr;
+    if (!label) return false;
+    memcpy(boxLabel, label, 86);
+    boxLabel[86] = 0;
+    claimState.store(uint8_t(ClaimState::Working));
+    claimWaiting.store(true);
+    return true;
+  }
+  bool apps() const { return boxApps.load(); }
+  bool apps(bool on) {
+    const uint8_t value = on;
+    if (on != boxApps.load() && !BoxStore::write("apps", &value, 1)) return false;
+    boxApps.store(on);
+    return true;
+  }
+};
+
+std::atomic<bool> boxUpdating{false}, boxInstalled{false};
+
+// The home port and the relay worker take turns with the box.
+SemaphoreHandle_t boxTurn = nullptr;
+
+struct BoxClock {
+  struct Guard {
+    Guard() { xSemaphoreTake(boxTurn, portMAX_DELAY); }
+    ~Guard() { xSemaphoreGive(boxTurn); }
+    Guard(const Guard&) = delete;
+  };
+  static uint32_t uptime() { return millis(); }
+  // Our own update is the one that must not cut its own connection.
+  static bool stopping() { return updating.load() && !boxUpdating.load(); }
+};
+
+// The same steps WLED takes around an update (ota_update.cpp:194-265).
+// Update.end() checks the image and only then makes it the next to start. If
+// it cannot start, the bootloader goes back to the firmware running now.
+struct BoxFlash {
+  bool begin(size_t size) {
+    if (updating.load() || Update.isRunning()) return false;
+    ours_ = true;
+    boxUpdating.store(true);
+#if WLED_WATCHDOG_TIMEOUT > 0
+    WLED::instance().disableWatchdog();
+#endif
+    UsermodManager::onUpdateBegin(true);
+    strip.suspend();
+    backupConfig();
+    pauseEffects(strip);
+    return Update.begin(size);
+  }
+  bool write(const uint8_t* data, size_t size) { return Update.write(const_cast<uint8_t*>(data), size) == size; }
+  bool finish() {
+    if (!Update.end(false)) { restore(); return false; }
+    bootloopCheckOTA();
+    boxInstalled.store(true);
+    return true;
+  }
+  // Also after a begin() that never started: then nothing here is ours.
+  void abort() {
+    if (!ours_) return;
+    if (Update.isRunning()) Update.abort();
+    restore();
+  }
+private:
+  bool ours_ = false;
+  void restore() {
+    ours_ = false;
+    strip.resume();
+    UsermodManager::onUpdateBegin(false);
+#if WLED_WATCHDOG_TIMEOUT > 0
+    WLED::instance().enableWatchdog();
+#endif
+    boxUpdating.store(false);
+  }
+};
+constexpr uint8_t updateKeys[2][65] = {MCO_UPDATE_KEYS};
+// The build and signing tools look for this text, so what a release says about
+// its server is what was compiled.
+#define MCO_TEXT_(x) #x
+#define MCO_TEXT(x) MCO_TEXT_(x)
+constexpr char boxServer[] = "mcoServer=" MCO_HOST ":" MCO_TEXT(MCO_PORT);
+
+// Only refuses. It is the first handler WLED's server asks, because usermods
+// start before the server does (wled.cpp:546,635).
+class BoxGuard : public AsyncWebHandler {
+  static bool appPath(const String& url) {
+    for (const char* path : {"/json", "/json/state", "/json/si", "/json/info", "/json/eff", "/json/pal", "/json/fxdata",
+                             "/json/palx", "/json/live", "/json/nodes", "/presets.json", "/win", "/ws"})
+      if (url.equals(path)) return true;
+    return false;
+  }
+  static bool firmware(const String& url) {
+    return !strncasecmp(url.c_str(), "/update", 7); // wled_server.cpp:511-615
+  }
+  static bool refused(AsyncWebServerRequest* request) {
+    const String& url = request->url();
+    // Updates have to be signed, so nobody uses WLED's own page.
+    if (firmware(url)) return true;
+    const IPAddress from = request->client()->remoteIP();
+    // This box's own workers, after they checked the phone.
+    if (from == IPAddress(127, 0, 0, 1)) return false;
+    // A box nobody owns yet gets its Wi-Fi over its own setup network.
+    if (!boxOwned.load() && apActive && request->client()->localIP() == WiFi.softAPIP()) return false;
+    return !(boxApps.load() && appPath(url));
+  }
+public:
+  bool canHandle(AsyncWebServerRequest* request) override { return refused(request); }
+  void handleUpload(AsyncWebServerRequest*, const String&, size_t, uint8_t*, size_t, bool) override {}
+  void handleBody(AsyncWebServerRequest*, uint8_t*, size_t, size_t, size_t) override {}
+  void handleRequest(AsyncWebServerRequest* request) override {
+    // Enough for the app to find the box and ask for its label.
+    if (request->method() == HTTP_GET && request->url().equals("/json/info")) {
+      char text[96];
+      snprintf(text, sizeof(text), "{\"brand\":\"MCO\",\"mac\":\"%s\",\"mcoBox\":1,\"port\":%u,\"owned\":%s}", identity,
+               unsigned(securePort), boxOwned.load() ? "true" : "false");
+      request->send(200, "application/json", text);
+      return;
+    }
+    request->send(403, "text/plain", "This box is locked. Use the app it was set up with.");
+  }
+};
+
+using Box = SecureBox<BoxWire, LocalServer, MbedCrypto, BoxStore, BoxPolicy, BoxFlash>;
+// Set once, before boxState says ready. Use it only under BoxClock::Guard.
+struct {
+  Box* box;
+  Roster<BoxStore>* roster;
+  BoxPolicy* policy;
+  LocalServer* local;
+  SecureBuffers* buffers;
+  const uint8_t *secret, *pub;
+} boxOpen{};
+
+// Called by the network worker (McoPower.cpp).
+bool boxExchange(Connection& relay, const Sealed& sealed) {
+  static RemoteBox<Connection, MbedCrypto>* remote = nullptr;
+  if (boxState.load() != 1) return false;
+  BoxClock::Guard guard;
+  if (!remote) remote = new (std::nothrow) RemoteBox<Connection, MbedCrypto>;
+  return remote && remote->exchange(sealed, relay, *boxOpen.box, *boxOpen.local, *boxOpen.buffers, boxOpen.secret,
+                                    boxOpen.pub, identity, clockSeconds.load(), millis());
+}
+// True when `out` holds a list the relay has not confirmed yet.
+bool boxPhones(char* out, size_t size, uint32_t& revision) {
+  if (boxState.load() != 1) return false;
+  BoxClock::Guard guard;
+  if (revision == boxOpen.roster->revision() || !boxOpen.policy->pass()) return false;
+  revision = boxOpen.roster->revision();
+  return passList<MbedCrypto>(out, size, *boxOpen.roster, boxOpen.policy->pass());
+}
+void boxKeyText(char (&out)[44]) {
+  uint8_t key[32];
+  memcpy(key, boxOpen.pub, 32);
+  tokenText(key, out);
+}
+
+void secureRun(void*) {
+  static uint8_t secret[32], pub[32];
+  Load found;
+  if (!BoxStore::read("key", secret, sizeof(secret), found)) {
+    // Made once, on the first start. The radio is on here, which the random
+    // source needs. Unreadable is not the same as missing.
+    while (found == Load::Empty && !WLED_CONNECTED && !apActive) vTaskDelay(pdMS_TO_TICKS(200));
+    if (found != Load::Empty || !MbedCrypto::random(secret, 32) || !BoxStore::write("key", secret, 32)) {
+      boxState.store(2);
+      vTaskDelete(nullptr);
+    }
+  }
+  using Server = SecureServer<BoxClock, LocalServer, MbedCrypto, BoxStore, BoxPolicy, BoxFlash>;
+  static BoxStore store;
+  static BoxPolicy policy;
+  static Roster<BoxStore> roster(store);
+  static BoxFlash flash;
+  const auto* slot = esp_ota_get_next_update_partition(nullptr);
+  static uint8_t serverHash[32];
+  const Part place[] = {{reinterpret_cast<const uint8_t*>(boxServer) + 10, sizeof(boxServer) - 11}};
+  const bool named = MbedCrypto::hash(serverHash, place, 1);
+  static Box box(roster, policy, flash,
+                 UpdateRules{MCO_BOARD, MCO_SECURITY, updateKeys, slot ? slot->size : 0, serverHash});
+  static LocalServer local;
+  auto* buffers = new (std::nothrow) SecureBuffers;
+  auto* server = buffers ? new (std::nothrow) Server(box, local, *buffers) : nullptr;
+  // Only a real power cycle opens the short time to claim the box.
+  if (!named || !server || !MbedCrypto::base(pub, secret) || !roster.begin(esp_reset_reason() == ESP_RST_POWERON)) {
+    boxState.store(2);
+    vTaskDelete(nullptr);
+  }
+  for (int i = 0; i < 32; ++i) snprintf(boxPublic + 2 * i, 3, "%02x", pub[i]);
+  boxOwned.store(roster.count() != 0);
+  // So the app can tell the new firmware from the old one after an update.
+  // The ESP partition API checks the image before it returns its digest.
+  uint8_t image[32];
+  if (esp_partition_get_sha256(esp_ota_get_running_partition(), image) == ESP_OK)
+    for (int i = 0; i < 32; ++i) snprintf(boxImage + 2 * i, 3, "%02x", image[i]);
+  uint8_t apps = 0;
+  if (BoxStore::read("apps", &apps, 1, found) && apps == 1 && roster.count()) boxApps.store(true);
+  policy.passesReady = BoxStore::read("pass", policy.passes, 32, found);
+  if (!policy.passesReady && found == Load::Empty) {
+    while (!WLED_CONNECTED && !apActive) vTaskDelay(pdMS_TO_TICKS(200)); // as for the key
+    policy.passesReady = MbedCrypto::random(policy.passes, 32) && BoxStore::write("pass", policy.passes, 32);
+  }
+  boxOpen = {&box, &roster, &policy, &local, buffers, secret, pub};
+  boxState.store(1);
+  for (;;) {
+    { BoxClock::Guard guard; roster.tick(millis()); }
+    if (boxInstalled.load()) {
+      vTaskDelay(pdMS_TO_TICKS(700)); // let the phone hear the answer
+      doReboot = true;
+      vTaskDelete(nullptr);
+    }
+    if (updating.load() || (!WLED_CONNECTED && !apActive)) {
+      server->stop();
+      vTaskDelay(pdMS_TO_TICKS(200));
+    } else if (server->listening() || server->begin(securePort)) {
+      server->step(secret, pub, identity, clockSeconds.load());
+    } else vTaskDelay(pdMS_TO_TICKS(1000));
+  }
+}
+
+BoxGuard boxGuard;
+
+// E1.31, Art-Net and DDP. DDP has no switch at all (e131.cpp:32-84), so the
+// listeners get a new receiver before WLED first starts them (wled.cpp:968).
+void lightsPacket(e131_packet_t* packet, IPAddress from, byte protocol, size_t size) {
+  if (boxApps.load()) handleE131Packet(packet, from, protocol, size);
+}
+void closeListener(ESPAsyncE131& listener) {
+  listener.~ESPAsyncE131();
+  new (&listener) ESPAsyncE131(lightsPacket);
+}
+
+void lockBox() {
+  boxTurn = xSemaphoreCreateMutex();
+  if (!boxTurn) { boxState.store(2); server.addHandler(&boxGuard); return; }
+  closeListener(e131);
+  closeListener(ddp);
+  server.addHandler(&boxGuard);
+  if (xTaskCreate(secureRun, "McoBox", 10240, nullptr, 1, nullptr) != pdPASS) boxState.store(2);
+}
+
+// WLED opens these again after a reconnect or a settings change, so this runs
+// on every pass. None of it is written to the settings by itself.
+void closeOtherWays() {
+  aOtaEnabled = false;         // wled.cpp:135,941
+  serialCanRX = false;         // wled_serial.cpp:75
+  if (boxApps.load()) return;
+  if (udpConnected) {          // udp.cpp:488: sync, live pixels and the JSON API over UDP
+    notifierUdp.stop();
+    if (udpRgbConnected) rgbUdp.stop();
+    if (udp2Connected) notifier2Udp.stop();
+    udpConnected = udpRgbConnected = udp2Connected = false;
+  }
+#ifndef WLED_DISABLE_ESPNOW
+  enableESPNow = false;
+#endif
+#ifndef WLED_DISABLE_MQTT
+  mqttEnabled = false;
+#endif
+#ifndef WLED_DISABLE_ALEXA
+  alexaEnabled = false;
+#endif
+#ifndef WLED_DISABLE_HUESYNC
+  huePollingEnabled = false;
+#endif
+}
+
+}  // namespace

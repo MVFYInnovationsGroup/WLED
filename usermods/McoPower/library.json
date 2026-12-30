@@ -1,0 +1,5 @@
+{
+  "name": "McoPower",
+  "license": "EUPL-1.2",
+  "build": { "libArchive": false }
+}
