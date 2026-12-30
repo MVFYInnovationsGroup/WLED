@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
 // mco-test: -lcrypto
+// mco-test-mbedtls: -lcrypto
 // The box's encrypted port: who gets in, what they may do, and that nothing
 // is accepted from anyone else.
 #include <algorithm>

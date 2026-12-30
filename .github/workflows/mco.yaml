@@ -62,6 +62,57 @@ jobs:
           path: ${{ runner.temp }}/probes
           if-no-files-found: error
 
+  # The box's crypto code (NoiseCrypto.h) calls mbedTLS. The host job runs it
+  # on OpenSSL only; this one builds the mbedTLS version the device toolchain
+  # ships (mco/mbedtls.version, checked by mco/test_mbedtls_version.py) and runs
+  # the tests that name it a second time against it.
+  mbedtls:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install OpenSSL headers
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev cmake
+
+      - name: Read the mbedTLS version
+        id: version
+        run: echo "tag=$(tr -d '[:space:]' < mco/mbedtls.version)" >> "$GITHUB_OUTPUT"
+
+      # Keyed by the tag alone. Only a push saves it, so a pull request cannot
+      # change what later runs use.
+      - name: Restore mbedTLS
+        id: mbedtls-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/mbedtls
+          key: mbedtls-${{ runner.os }}-${{ steps.version.outputs.tag }}
+
+      - name: Build mbedTLS
+        if: steps.mbedtls-cache.outputs.cache-hit != 'true'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/mbedtls-src"
+          git clone --depth 1 --branch "$TAG" https://github.com/Mbed-TLS/mbedtls "$src"
+          git -C "$src" submodule update --init --depth 1
+          cmake -S "$src" -B "$src/build" -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/mbedtls"
+          cmake --build "$src/build" --parallel
+          cmake --install "$src/build"
+
+      - name: Save mbedTLS
+        if: github.event_name == 'push' && steps.mbedtls-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/mbedtls
+          key: ${{ steps.mbedtls-cache.outputs.cache-primary-key }}
+
+      - name: Host tests against mbedTLS
+        run: MCO_REQUIRE_MBEDTLS=1 MCO_MBEDTLS_PREFIX="$RUNNER_TEMP/mbedtls" bash mco/test.sh
+
   # The envs to build: four representative ones on a pull request, every env
   # that `build.py list` names on a push to mco/** and on a tag. Each comes
   # with its toolchain, the stock platform for open and pioarduino for the

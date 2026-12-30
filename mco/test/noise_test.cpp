@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 // mco-test: -lcrypto
 // mco-test-args: noise-vectors
+// mco-test-mbedtls: -lmbedcrypto
 // The box's side of the encrypted channel against published vectors.
 // Usage: noise_test VECTORS, where VECTORS holds "name value" lines.
 #include <cstdlib>
