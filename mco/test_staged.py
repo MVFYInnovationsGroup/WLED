@@ -125,6 +125,75 @@ def build_and_run(test, source, include, files):
                          f"{source.name} failed:\n{result.stdout}{result.stderr}")
 
 
+def between(test, filename, first, hook, last):
+    """hook appears once in filename, after first and before last."""
+    source = read(filename)
+    test.assertEqual(source.count(hook), 1, f"{filename}: {hook}")
+    test.assertLess(source.index(first), source.index(hook), f"{filename}: {hook} before {first}")
+    test.assertLess(source.index(hook), source.index(last), f"{filename}: {hook} after {last}")
+
+
+class StateHooks(unittest.TestCase):
+    """mco_hooks.h: every state change from the network is asked about first."""
+
+    def test_weak_defaults_admit(self):
+        hooks = read("mco_hooks.cpp")
+        for default in ("__attribute__((weak)) bool mcoAdmitState(const uint8_t*, size_t, uint32_t) "
+                        "{ return true; }",
+                        "__attribute__((weak)) bool mcoAdmitApi() { return true; }"):
+            self.assertEqual(hooks.count(default), 1, default)
+        self.assertEqual(read("mco_hooks.h").count("constexpr uint32_t mcoUnknownSender = 0;"), 1)
+
+    def test_http_and_websocket(self):
+        # The /json POST handler, after its lock and before its parse
+        # (upstream wled_server.cpp:425-431), and refused with 403.
+        between(self, "wled_server.cpp", "requestJSONBufferLock(JSON_LOCK_SERVER)",
+                "!mcoAdmitState(static_cast<const uint8_t*>(request->_tempObject), request->contentLength(),\n"
+                "                       uint32_t(request->client()->remoteIP()))) {\n"
+                "      releaseJSONBufferLock();\n"
+                "      serveJsonError(request, 403, ERR_DENIED);\n",
+                "deserializeJson(*pDoc, (uint8_t*)(request->_tempObject))")
+        # A /ws text frame (upstream ws.cpp:48-53).
+        between(self, "ws.cpp", "requestJSONBufferLock(JSON_LOCK_WS_RECEIVE)",
+                "if (!mcoAdmitState(data, len, uint32_t(client->remoteIP()))) {\n"
+                "          releaseJSONBufferLock();\n          return;\n",
+                "deserializeJson(*pDoc, data, len)")
+
+    def test_udp_and_mqtt(self):
+        # The API over UDP (upstream udp.cpp:648-660): the HTTP API runs only
+        # when admitted, and JSON is parsed only when admitted, with no sender.
+        udp = read("udp.cpp")
+        self.assertEqual(udp.count("handleSet("), 1)
+        self.assertEqual(udp.count("deserializeJson("), 1)
+        between(self, "udp.cpp", "  udpIn[packetSize] = '\\0';",
+                "    if (udpIn[0] >= 'A' && udpIn[0] <= 'Z' && mcoAdmitApi()) { //HTTP API\n",
+                "      handleSet(nullptr, apireq);")
+        between(self, "udp.cpp", "      handleSet(nullptr, apireq);",
+                "    } else if (udpIn[0] == '{' && mcoAdmitState(udpIn, packetSize, mcoUnknownSender)) {"
+                " //JSON API\n      DeserializationError error = deserializeJson(*pDoc, udpIn);\n",
+                "UsermodManager::onUdpPacket(udpIn, packetSize);")
+        # MQTT's /api topic (upstream mqtt.cpp:115-124), the same way.
+        mqtt = read("mqtt.cpp")
+        self.assertEqual(mqtt.count("handleSet("), 1)
+        self.assertEqual(mqtt.count("deserializeJson("), 1)
+        between(self, "mqtt.cpp", 'PSTR("/api")',
+                "        if (mcoAdmitState(reinterpret_cast<const uint8_t*>(payloadStr), total, mcoUnknownSender)) {\n"
+                "          deserializeJson(*pDoc, payloadStr);\n",
+                "      } else if (mcoAdmitApi()) { //HTTP API\n")
+        between(self, "mqtt.cpp", "deserializeJson(*pDoc, payloadStr);",
+                "      } else if (mcoAdmitApi()) { //HTTP API\n"
+                "        String apireq = \"win\"; apireq += '&'; // reduce flash string usage\n"
+                "        apireq += payloadStr;\n        handleSet(nullptr, apireq);\n",
+                "releaseJSONBufferLock();\n    }\n  } else if (strlen(topic) != 0) {")
+
+    def test_every_hooked_file_includes_the_header(self):
+        hooked = sorted(path.name for path in WLED.glob("*.cpp")
+                        if "mcoAdmitState(" in path.read_text() or "mcoAdmitApi(" in path.read_text())
+        self.assertEqual(hooked, ["mco_hooks.cpp", "mqtt.cpp", "udp.cpp", "wled_server.cpp", "ws.cpp"])
+        for filename in hooked:
+            self.assertEqual(read(filename).count('#include "mco_hooks.h"'), 1, filename)
+
+
 class FramePatches(unittest.TestCase):
     def assertContains(self, filename, text):
         self.assertTrue(text in read(filename), f"{filename} lacks {text!r}")

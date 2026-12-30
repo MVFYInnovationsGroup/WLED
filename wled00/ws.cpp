@@ -1,4 +1,5 @@
 #include "wled.h"
+#include "mco_hooks.h"
 
 /*
  * WebSockets server for bidirectional communication
@@ -47,6 +48,13 @@ void wsEvent(AsyncWebSocket * server, AsyncWebSocketClient * client, AwsEventTyp
         bool verboseResponse = false;
         if (!requestJSONBufferLock(JSON_LOCK_WS_RECEIVE)) {
           client->text(F("{\"error\":3}")); // ERR_NOBUF
+          return;
+        }
+
+        // A state change, before it is parsed (mco_hooks.h). Refused, the
+        // frame is dropped as one that does not parse is.
+        if (!mcoAdmitState(data, len, uint32_t(client->remoteIP()))) {
+          releaseJSONBufferLock();
           return;
         }
 

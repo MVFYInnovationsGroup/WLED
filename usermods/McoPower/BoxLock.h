@@ -14,11 +14,15 @@
 #include "RemoteBox.h"
 #include "SecureServer.h"
 #include "UpdatePause.h"
+#include "mco_hooks.h"
 
 namespace {
+namespace rules = mco_power::rules;
 
 std::atomic<bool> boxOwned{true};   // assume the strict case until known
 std::atomic<bool> boxApps{false};
+// Set when the apps go off, so WLED's loop closes the sockets they opened.
+std::atomic<bool> boxAppsClosed{false};
 char boxPublic[65]{};               // written once, before boxState is ready
 char boxImage[65]{};                // the running firmware, for the same moment
 std::atomic<uint8_t> boxState{0};   // 0 starting, 1 ready, 2 storage damaged
@@ -87,7 +91,10 @@ struct BoxPolicy {
   bool apps(bool on) {
     const uint8_t value = on;
     if (on != boxApps.load() && !BoxStore::write("apps", &value, 1)) return false;
-    boxApps.store(on);
+    // A socket another app opened stays open after the apps go off, and its
+    // pixel frames do not ask anyone (ws.cpp). closeOtherWays closes them on
+    // WLED's own loop, where WLED itself works the sockets (ws.cpp:245-252).
+    if (boxApps.exchange(on) && !on) boxAppsClosed.store(true);
     return true;
   }
 };
@@ -326,6 +333,9 @@ void closeOtherWays() {
 #endif
   rules::OtherWays now = was;
   rules::closeOtherWays(now, boxApps.load());
+#ifdef WLED_ENABLE_WEBSOCKETS
+  if (boxAppsClosed.exchange(false)) ws.closeAll(1008);  // policy violation
+#endif
   auto closed = [](bool before, bool after) { return before && !after; };
   if (closed(was.arduinoOta, now.arduinoOta)) aOtaEnabled = false;
   if (closed(was.serialRx, now.serialRx)) serialCanRX = false;
@@ -347,3 +357,14 @@ void closeOtherWays() {
 }
 
 }  // namespace
+
+// WLED asks this before it parses a state change from the network
+// (mco_hooks.h). Only images with the lock build this file (McoPower.cpp,
+// MCO_SECURE), so every other image keeps WLED's weak default, which admits
+// everything. What passes is rules::admitStateFrom (BoxRules.h). Loopback is
+// compared in the form the callers pass, uint32_t(IPAddress).
+bool mcoAdmitState(const uint8_t* data, size_t len, uint32_t remoteIp) {
+  return mco_power::rules::admitStateFrom(data, len, remoteIp == uint32_t(IPAddress(127, 0, 0, 1)), boxApps.load());
+}
+// The same for WLED's HTTP API over UDP and MQTT: rules::admitApi.
+bool mcoAdmitApi() { return mco_power::rules::admitApi(); }

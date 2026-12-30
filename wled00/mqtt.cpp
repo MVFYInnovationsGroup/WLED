@@ -1,4 +1,5 @@
 #include "wled.h"
+#include "mco_hooks.h"
 
 /*
  * MQTT communication protocol for home automation
@@ -114,10 +115,14 @@ static void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProp
     colorUpdated(CALL_MODE_DIRECT_CHANGE);
   } else if (strcmp_P(topic, PSTR("/api")) == 0) {
     if (requestJSONBufferLock(JSON_LOCK_MQTT)) {
+      // Both are asked first (mco_hooks.h). A broker passes on anyone's
+      // message, so no sender is passed.
       if (payloadStr[0] == '{') { //JSON API
-        deserializeJson(*pDoc, payloadStr);
-        deserializeState(pDoc->as<JsonObject>());
-      } else { //HTTP API
+        if (mcoAdmitState(reinterpret_cast<const uint8_t*>(payloadStr), total, mcoUnknownSender)) {
+          deserializeJson(*pDoc, payloadStr);
+          deserializeState(pDoc->as<JsonObject>());
+        }
+      } else if (mcoAdmitApi()) { //HTTP API
         String apireq = "win"; apireq += '&'; // reduce flash string usage
         apireq += payloadStr;
         handleSet(nullptr, apireq);

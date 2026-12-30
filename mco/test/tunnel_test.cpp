@@ -82,7 +82,7 @@ static std::string http(const std::string& body, const char* status = "200 OK") 
 static bool state(const std::string& body) {
   bool all = false;
   for (size_t step : {size_t(1), size_t(3), size_t(4096)}) {
-    StateGuard guard;
+    StateGuard guard(Allow::Relay);
     bool ok = true;
     for (size_t i = 0; ok && i < body.size(); i += step)
       ok = guard.feed(body.data() + i, std::min(step, body.size() - i));

@@ -1,5 +1,6 @@
 #include "wled.h"
 #include "mco_frame_clock.h"
+#include "mco_hooks.h"
 #if defined(ESP32) && defined(MCO_STALL_RECOVERY)
 #include "mco_stall.h"
 #endif
@@ -443,6 +444,16 @@ void initServer()
 
     if (!requestJSONBufferLock(JSON_LOCK_SERVER)) {
       request->deferResponse();
+      return;
+    }
+
+    // A state change, before it is parsed (mco_hooks.h). Settings go to
+    // deserializeConfig below and are not state.
+    if (request->url().indexOf(F("cfg")) < 0 &&
+        !mcoAdmitState(static_cast<const uint8_t*>(request->_tempObject), request->contentLength(),
+                       uint32_t(request->client()->remoteIP()))) {
+      releaseJSONBufferLock();
+      serveJsonError(request, 403, ERR_DENIED);
       return;
     }
 

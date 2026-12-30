@@ -1,4 +1,5 @@
 #include "wled.h"
+#include "mco_hooks.h"
 
 /*
  * UDP sync notifier / Realtime / Hyperion / TPM2.NET
@@ -649,11 +650,14 @@ void handleNotifications()
   udpIn[packetSize] = '\0';
 
   if (requestJSONBufferLock(JSON_LOCK_NOTIFY)) {
-    if (udpIn[0] >= 'A' && udpIn[0] <= 'Z') { //HTTP API
+    // Both are asked first (mco_hooks.h). A datagram's sender proves
+    // nothing, so none is passed. The JSON check covers every byte up to the
+    // NUL above, which is what deserializeJson reads.
+    if (udpIn[0] >= 'A' && udpIn[0] <= 'Z' && mcoAdmitApi()) { //HTTP API
       String apireq = "win"; apireq += '&'; // reduce flash string usage
       apireq += (char*)udpIn;
       handleSet(nullptr, apireq);
-    } else if (udpIn[0] == '{') { //JSON API
+    } else if (udpIn[0] == '{' && mcoAdmitState(udpIn, packetSize, mcoUnknownSender)) { //JSON API
       DeserializationError error = deserializeJson(*pDoc, udpIn);
       JsonObject root = pDoc->as<JsonObject>();
       if (!error && !root.isNull()) deserializeState(root);

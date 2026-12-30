@@ -193,20 +193,30 @@ inline bool within(const char* path, const char* root) {
   return !strncmp(path, root, n) && (!path[n] || path[n] == '.');
 }
 
+// Who sent a state change. Relay: the app's own requests from away
+// (TunnelRun). OtherApp: another device on the home network, while the
+// owner lets other apps in (BoxRules.h, admitState).
+enum class Allow : uint8_t { Relay, OtherApp };
+
 // Commands that change light, never the controller. 54ad04bd
 // json.cpp:383-560. Absent on purpose: rb (restart), win (every HTTP API
 // command), wifi (starts the setup network), pin, rmcpal, ledmap, time.
+// Other apps do not get psave and pdel either, which write and delete
+// preset files (json.cpp:505-509).
 class StateGuard {
   Json json;
-  static bool allowed(const char* path) {
-    for (const char* key : {"on", "bri", "transition", "tt", "tb", "bs", "seg", "ps", "psave",
-                            "pdel", "playlist", "np", "nl", "mainseg", "n", "v", "o", "ib", "sb",
-                            "sc", "ql", "lor", "live", "udpn.nn"})
+  Allow allow_;
+  bool allowed(const char* path) const {
+    for (const char* key : {"on", "bri", "transition", "tt", "tb", "bs", "seg", "ps", "playlist",
+                            "np", "nl", "mainseg", "n", "v", "o", "ib", "sb", "sc", "ql", "lor",
+                            "live", "udpn.nn"})
       if (within(path, key)) return true;
+    if (allow_ == Allow::Relay && (within(path, "psave") || within(path, "pdel"))) return true;
     return !strcmp(path, "udpn");
   }
   bool any = false;
 public:
+  explicit StateGuard(Allow allow) : allow_(allow) {}
   bool feed(const char* data, size_t size) {
     for (size_t i = 0; i < size; ++i) {
       Json::At at;
@@ -553,7 +563,7 @@ public:
       local.close();
     }
     if (c.write) {
-      StateGuard state;
+      StateGuard state(Allow::Relay);
       if (!(c.config() ? forward(b.config, ok) : forward(state, ok))) { local.close(); return false; }
       if (!ok) return only(refused ? refusedStatus : failedStatus);
     } else if (!ask(false, c.path, 0)) return only(failedStatus);
