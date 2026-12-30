@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "Noise.h"
+#include "PowerCount.h"
 
 namespace mco_power {
 
@@ -34,7 +35,6 @@ struct RosterRecord {
 enum class Change : uint8_t { Done, Denied, Full, LastOwner, Unknown, Invalid, NotSaved };
 
 // `Store` supplies: Load load(RosterRecord&) and bool save(const RosterRecord&).
-enum class Load : uint8_t { Found, Empty, Failed };
 
 template <class Store>
 class Roster {
