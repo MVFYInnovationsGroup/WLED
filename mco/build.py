@@ -26,7 +26,7 @@ import shutil
 import ssl
 import struct
 import subprocess
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, mkdtemp
 from typing import Optional
 from urllib.parse import urlsplit
 
@@ -634,6 +634,40 @@ def pio_environment(caller, options):
     return env, dropped
 
 
+@contextmanager
+def first_install_build(build, first_install):
+    """The extra PlatformIO settings of one build. Only the platform's
+    post-action on firmware.bin writes firmware.factory.bin
+    (esp32_create_combined_bin in its builder/main.py), and SCons runs no
+    post-action for a target it takes from the build cache (platformio.ini's
+    build_cache_dir). So a first install builds with a new, empty cache, which
+    is removed afterwards, also when the build fails, and starts without the
+    firmware.bin and firmware.factory.bin of an earlier build: either file
+    left behind would let the post-action be skipped, or stand in for it."""
+    if not first_install:
+        yield {}
+        return
+    for name in ("firmware.bin", "firmware.factory.bin"):
+        (build / name).unlink(missing_ok=True)
+    cache = Path(mkdtemp(prefix="mco-build-cache-"))
+    try:
+        yield {"PLATFORMIO_BUILD_CACHE_DIR": str(cache)}
+    finally:
+        shutil.rmtree(cache, ignore_errors=True)
+
+
+def first_install_image(build, image):
+    """This build's firmware.factory.bin, which must hold the verified image."""
+    factory = build / "firmware.factory.bin"
+    if not factory.is_file():
+        raise ValueError("The build made no firmware.factory.bin, so there is no first install over USB. "
+                         "PlatformIO skipped or failed its esptool merge-bin step; build again.")
+    whole = factory.read_bytes()
+    if whole[0x10000:0x10000 + len(image)] != image:
+        raise ValueError("The first-install file does not match the verified image.")
+    return whole
+
+
 def cmd_list(_args, _parser):
     for env in envs():
         print(env)
@@ -698,6 +732,9 @@ def cmd_build(args, parser):
     ca = RELAY_ROOTS if settings else None
     inputs = build_inputs(args.env, settings, ca, secure, update, stall_recovery=args.stall_recovery)
     source = source_of(ROOT)
+    # A shared image with no update to bind is a first install over USB, and
+    # needs its factory.bin (first_install_build).
+    first_install = bool(settings) and update is None
     env, dropped = pio_environment(os.environ, options)
     if dropped:
         print(f"Not passed to PlatformIO, so they cannot change the image: {', '.join(dropped)}")
@@ -710,8 +747,9 @@ def cmd_build(args, parser):
         (build / INPUTS).unlink(missing_ok=True)
         PRIVATE_HEADER.unlink(missing_ok=True)
         host = write_private_header(PRIVATE_HEADER, settings, ca, secure) if settings else None
-        with update_version(ROOT / "package.json") if update else nullcontext():
-            subprocess.run([pio(), "run", "-e", args.env], cwd=ROOT, env=env, check=True)
+        with update_version(ROOT / "package.json") if update else nullcontext(), \
+                first_install_build(build, first_install) as fresh:
+            subprocess.run([pio(), "run", "-e", args.env], cwd=ROOT, env=dict(env, **fresh), check=True)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     except subprocess.CalledProcessError as error:
@@ -720,18 +758,27 @@ def cmd_build(args, parser):
         image = (build / "firmware.bin").read_bytes()
         manifest = checked(board, image, (build / "partitions.bin").read_bytes(), host,
                            installed, update, inputs)
+        if first_install:
+            first_install_image(build, image)
     except (OSError, ValueError) as error:
         raise SystemExit(f"{args.env}: {error}") from None
     (build / INPUTS).write_text(json.dumps(inputs, indent=2) + "\n")
     manifest["controllerInfoCompared"] = bool(args.installed_info)
     manifest["source"] = source
     if args.out:
-        write_out(args.out, build, image, manifest, shared=bool(settings), first_install=update is None)
+        try:
+            write_out(args.out, build, image, manifest, shared=bool(settings), first_install=update is None)
+        except (OSError, ValueError) as error:
+            raise SystemExit(f"{args.env}: {error}") from None
     report(args.env, manifest, installed)
     print("Image verified. No device was flashed.")
 
 
 def write_out(out, build, image, manifest, *, shared, first_install):
+    # The first install over USB: bootloader, layout and app in one file. It
+    # has nothing about a particular box, so it suits any number of them. Only
+    # shared builds produce it, and every shared first install must.
+    whole = first_install_image(build, image) if shared and first_install else None
     out.mkdir(mode=0o700)
     (out / "firmware.bin").write_bytes(image)
     text = (json.dumps(manifest, indent=2) + "\n").encode()
@@ -739,14 +786,7 @@ def write_out(out, build, image, manifest, *, shared, first_install):
     # Every file written out, the manifest too: it names the image's inputs.
     sums = manifest["imageSHA256"] + "  firmware.bin\n"
     sums += hashlib.sha256(text).hexdigest() + "  manifest.json\n"
-    # The first install over USB: bootloader, layout and app in one file. It
-    # has nothing about a particular box, so it suits any number of them. Only
-    # shared builds may produce it.
-    factory = build / "firmware.factory.bin"
-    if shared and first_install and factory.exists():
-        whole = factory.read_bytes()
-        if whole[0x10000:0x10000 + len(image)] != image:
-            raise SystemExit("The first-install file does not match the verified image.")
+    if whole is not None:
         (out / "factory.bin").write_bytes(whole)
         sums += hashlib.sha256(whole).hexdigest() + "  factory.bin\n"
     (out / "SHA256SUMS").write_text(sums)

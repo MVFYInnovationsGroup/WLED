@@ -423,6 +423,56 @@ class BuildTests(unittest.TestCase):
                     self.assertEqual(digest, hashlib.sha256((out / name).read_bytes()).hexdigest(), name)
                 self.assertEqual(sorted(p.name for p in out.iterdir()), sorted(names + ["SHA256SUMS"]))
 
+    def test_a_shared_first_install_needs_its_factory_bin(self):
+        # Only the platform's post-action on firmware.bin writes
+        # firmware.factory.bin, and a build taken from the cache skips it.
+        image = sample(PROFILES[OCTA].release(True), size=16) + b"firmware"
+        manifest = {"imageSHA256": hashlib.sha256(image).hexdigest()}
+        for factory in (None, bytes(0x10000) + image[:-1] + b"X", bytes(0x1000) + image):
+            with tempfile.TemporaryDirectory() as tmp:
+                built, out = Path(tmp) / "build", Path(tmp) / "out"
+                built.mkdir()
+                if factory is not None:
+                    (built / "firmware.factory.bin").write_bytes(factory)
+                with self.assertRaisesRegex(ValueError, "factory.bin|first-install"):
+                    build.write_out(out, built, image, manifest, shared=True, first_install=True)
+                with self.assertRaisesRegex(ValueError, "factory.bin|first-install"):
+                    build.first_install_image(built, image)
+                # Nothing is written out for a build that cannot be installed.
+                self.assertFalse(out.exists())
+                # An update, or an open image, has no first install to miss.
+                build.write_out(out, built, image, manifest, shared=True, first_install=False)
+                self.assertFalse((out / "factory.bin").exists())
+
+    def test_a_first_install_build_starts_without_the_cache_or_old_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            built = Path(tmp) / "build"
+            built.mkdir()
+            for name in ("firmware.bin", "firmware.factory.bin", "firmware.elf"):
+                (built / name).write_bytes(b"old")
+            with build.first_install_build(built, True) as options:
+                cache = Path(options["PLATFORMIO_BUILD_CACHE_DIR"])
+                self.assertEqual(sorted(options), ["PLATFORMIO_BUILD_CACHE_DIR"])
+                self.assertTrue(cache.is_dir() and not any(cache.iterdir()))
+                self.assertNotIn(ROOT, cache.resolve().parents)
+                # Gone, so the post-action must make both again.
+                self.assertEqual(sorted(p.name for p in built.iterdir()), ["firmware.elf"])
+                (cache / "object").write_bytes(b"x")
+            self.assertFalse(cache.exists())
+            # Removed after a failed build too.
+            with self.assertRaises(RuntimeError):
+                with build.first_install_build(built, True) as options:
+                    cache = Path(options["PLATFORMIO_BUILD_CACHE_DIR"])
+                    raise RuntimeError("the compile failed")
+            self.assertFalse(cache.exists())
+            # Anything else builds as before, with the shared cache.
+            (built / "firmware.bin").write_bytes(b"old")
+            with build.first_install_build(built, False) as options:
+                self.assertEqual(options, {})
+            self.assertTrue((built / "firmware.bin").exists())
+        # The caller's own cache setting never reaches PlatformIO.
+        self.assertEqual(pio_environment({"PLATFORMIO_BUILD_CACHE_DIR": "/elsewhere"}, {})[0], {})
+
     def test_the_secure_mark_is_the_one_a_box_looks_for(self):
         # OtherSlot.h's mark, with its NUL, and only the lock includes it, so
         # only a secure image can carry it.
