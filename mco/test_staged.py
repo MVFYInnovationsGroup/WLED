@@ -47,6 +47,7 @@ STAGED = {
     # time. As a system header, so only the test's own warnings fail it.
     "staged_test.cpp": ("-isystem", ["playlist.cpp", "mco_frame_plan.h", "mco_frame_clock.h",
                                      "mco_frame_play.h", "wled.h"]),
+    "dates_test.cpp": ("-I", ["mco_dates.h", "timer_layout.h"]),
 }
 
 
@@ -100,6 +101,10 @@ class FramePatches(unittest.TestCase):
                                ("wled_server.cpp", "mco_frame::requestHold(root)"),
                                ("playlist.cpp", "mco_frame::play(presetCycledTime)")):
             self.assertEqual(read(filename).count(hook), 1, f"{filename}: {hook}")
+
+    def test_dates_hooks(self):
+        self.assertContains("cfg.cpp", "mco_dates::read(timer, ::timers.back())")
+        self.assertContains("ntp.cpp", "dates.tick(timers")
 
     def test_staged_programs(self):
         marked = sorted(path.name for path in TESTS.glob("*_test.cpp")

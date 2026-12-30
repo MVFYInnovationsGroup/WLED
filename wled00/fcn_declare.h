@@ -246,6 +246,7 @@ struct Timer {
   uint8_t monthEnd;
   uint8_t dayStart;
   uint8_t dayEnd;
+  uint32_t mcoOnce = 0, mcoUntil = 0;
   inline bool isEnabled() const { return (weekdays & 0x01) && (preset != 0); }
   inline bool isSunrise() const { return hour == TH_SUNRISE; }
   inline bool isSunset() const { return hour == TH_SUNSET; }

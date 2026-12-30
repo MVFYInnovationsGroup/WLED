@@ -1,5 +1,6 @@
 #include "wled.h"
 #include "mco_frame_clock.h"
+#include "mco_dates.h"
 #include "wled_ethernet.h"
 #include "bus_wrapper.h"
 
@@ -772,6 +773,12 @@ bool deserializeConfig(JsonObject doc, bool fromFS) {
         me = end[F("mon")] | 12;
         de = end[F("day")] | 31;
       }
+      if (timer.containsKey("mcoOnce") || timer.containsKey("mcoUntil")) {
+        const size_t previous = ::timers.size();
+        addTimer(p, h, m, 0, ms, me, ds, de);
+        if (::timers.size() > previous) mco_dates::read(timer, ::timers.back());
+        continue;
+      }
       addTimer(p, h, m, wd, ms, me, ds, de);
     }
   }
@@ -1304,6 +1311,7 @@ void serializeConfig(JsonObject root) {
     const Timer& t = ::timers[i];
     if (t.preset == 0 && t.hour == 0 && t.minute == 0) continue;
     JsonObject ti = timers_ins.createNestedObject();
+    mco_dates::write(ti, t);
     setConfigValue(ti, F("en"), t.isEnabled() ? 1 : 0);
     setConfigValue(ti, F("hour"), t.hour);
     setConfigValue(ti, F("min"), t.minute);

@@ -894,6 +894,7 @@ void serializeInfo(JsonObject root)
   getTimeString(time);
   root[F("time")] = time;
 
+  root[F("mcoDates")] = 1;
   mco_frame::writeInfo(root);
   UsermodManager::addToJsonInfo(root);
 

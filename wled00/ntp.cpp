@@ -1,6 +1,7 @@
 #include "src/dependencies/timezone/Timezone.h"
 #include "wled.h"
 #include "mco_frame_clock.h"
+#include "mco_dates.h"
 #include "fcn_declare.h"
 #include "asyncDNS.h"
 #include <memory>
@@ -189,6 +190,12 @@ void handleTime() {
     toki.printTime(toki.getTime());
     #endif
     updateLocalTime();
+    if (mco_frame::synced()) {
+      static mco_dates::Clock dates;
+      const uint8_t slot = dates.tick(timers, toki.second() / 60, mco_frame::uptimeSeconds() - 1,
+          !doReboot && !realtimeMode && !nightlightActive && currentPlaylist < 0);
+      if (slot && !doReboot) applyPreset(slot, mco_dates::callMode);
+    }
     checkTimers();
     checkCountdown();
   }

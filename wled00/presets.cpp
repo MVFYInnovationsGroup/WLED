@@ -1,4 +1,6 @@
 #include "wled.h"
+#include "mco_frame_clock.h"
+#include "mco_dates.h"
 
 /*
  * Methods to handle saving and loading presets to/from the filesystem
@@ -180,6 +182,10 @@ void handlePresets()
   }
   fdo = pDoc->as<JsonObject>();
 
+  if (tmpMode == mco_dates::callMode) {
+    tmpMode = CALL_MODE_NO_NOTIFY;
+    if (!bri && !presetErrFlag && mco_dates::canWake(fdo, strip.getSegmentsNum())) fdo["on"] = true;
+  }
   // only reset errorflag if previous error was preset-related
   if ((errorFlag == ERR_NONE) || (errorFlag == ERR_FS_PLOAD)) errorFlag = presetErrFlag;
 
