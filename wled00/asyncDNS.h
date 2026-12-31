@@ -9,6 +9,9 @@
 #include <memory>
 #include <lwip/dns.h>
 #include <lwip/err.h>
+#ifdef ARDUINO_ARCH_ESP32
+#include <lwip/tcpip.h> // LOCK_TCPIP_CORE
+#endif
 
 class AsyncDNS {
 
@@ -42,7 +45,19 @@ class AsyncDNS {
     if (!callback_state) return {};
 
     current->_status = result::Busy;
+    // dns_gethostbyname is a raw lwIP call, and this runs on loopTask. lwIP
+    // makes its DNS socket inside the first one. With core locking on, that
+    // aborts unless the caller holds the lock: "assert failed:
+    // udp_new_ip_type udp.c:1278 (Required to lock TCPIP core
+    // functionality!)", measured 2026-12-28 on a v4 Brainboard with no saved
+    // Wi-Fi, which then restarted without end.
+#if LWIP_TCPIP_CORE_LOCKING
+    LOCK_TCPIP_CORE();
+#endif
     err_t err = dns_gethostbyname(hostname, &current->_raw_addr, _dns_callback, callback_state.get());
+#if LWIP_TCPIP_CORE_LOCKING
+    UNLOCK_TCPIP_CORE();
+#endif
     if (err == ERR_OK) {
       current->_status = result::Success; // result already in cache
     } else if (err == ERR_INPROGRESS) {
